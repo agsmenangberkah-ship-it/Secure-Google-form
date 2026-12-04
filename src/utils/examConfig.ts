@@ -12,6 +12,8 @@ export interface SecurityConfig {
   detectTabSwitch: boolean;
   detectFullscreenExit: boolean;
   timer: boolean;
+  ultraSensitiveMode: boolean;
+  detectExternalOverlay: boolean;
 }
 
 export interface ExamConfig {
@@ -111,6 +113,8 @@ export const DEFAULT_SECURITY_CONFIG: SecurityConfig = {
   detectTabSwitch: true,
   detectFullscreenExit: true,
   timer: true,
+  ultraSensitiveMode: true,
+  detectExternalOverlay: true,
 };
 
 export interface SecurityOptionMeta {
@@ -128,6 +132,8 @@ export const SECURITY_OPTIONS: readonly SecurityOptionMeta[] = [
   { key: 'detectTabSwitch', label: 'Deteksi Pindah Tab' },
   { key: 'detectFullscreenExit', label: 'Deteksi Keluar Fullscreen' },
   { key: 'timer', label: 'Timer' },
+  { key: 'ultraSensitiveMode', label: 'Ultra Sensitive Mode' },
+  { key: 'detectExternalOverlay', label: 'External Overlay Detection' },
 ];
 
 export const VIOLATION_ACTION_OPTIONS: ReadonlyArray<{
@@ -315,6 +321,7 @@ export function decodeExamConfig(encoded: string): ExamConfig | null {
       return null;
     }
 
+    const detectTabSwitch = Boolean(security.detectTabSwitch);
     const parsedSecurity: SecurityConfig = {
       fullscreen: Boolean(security.fullscreen),
       blockCopy: Boolean(security.blockCopy),
@@ -322,9 +329,18 @@ export function decodeExamConfig(encoded: string): ExamConfig | null {
       blockCut: Boolean(security.blockCut),
       blockContextMenu: Boolean(security.blockContextMenu),
       blockSelection: Boolean(security.blockSelection),
-      detectTabSwitch: Boolean(security.detectTabSwitch),
+      detectTabSwitch,
       detectFullscreenExit: Boolean(security.detectFullscreenExit),
       timer: Boolean(security.timer),
+      // Backward compatibility for legacy Secure Exam Links generated before Ultra Sensitive patch
+      ultraSensitiveMode:
+        'ultraSensitiveMode' in security
+          ? Boolean(security.ultraSensitiveMode)
+          : detectTabSwitch,
+      detectExternalOverlay:
+        'detectExternalOverlay' in security
+          ? Boolean(security.detectExternalOverlay)
+          : detectTabSwitch,
     };
 
     return {

@@ -44,10 +44,6 @@ import {
   resolveExamControlStatus,
   type TimerVisualStatus,
 } from '../utils/examTimer';
-import {
-  fetchExamSessionStatus,
-  reportExamViolation,
-} from '../utils/examRegistryApi';
 import type { StudentExamSession } from '../utils/studentSession';
 
 // Admin access is intentionally separated from the student exam interface.
@@ -70,14 +66,6 @@ interface StudentExamStartedViewProps {
   config: ExamConfig;
   session: StudentExamSession;
   initialFullscreenFailed: boolean;
-  onServerBlocked?: (info: {
-    message: string;
-    blockReason?: string;
-    violationCount?: number;
-    blockLimit?: number;
-    blockedAt?: string;
-  }) => void;
-  onServerUnblocked?: () => void;
 }
 
 function getTimerBadgeClasses(status: TimerVisualStatus): string {
@@ -100,11 +88,8 @@ export function StudentExamStartedView({
   config,
   session,
   initialFullscreenFailed,
-  onServerBlocked,
-  onServerUnblocked,
 }: StudentExamStartedViewProps) {
   const isMobile = useMemo(() => isMobileDevice(), []);
-  const effectiveBlockLimit = session.blockLimit ?? config.maxViolations;
 
   // Load persisted violation & lock state synchronously from sessionStorage
   const [violationHistory, setViolationHistory] = useState<ViolationHistory>(
@@ -114,7 +99,7 @@ export function StudentExamStartedView({
         loaded.examStatus === 'LOCKED' ||
         shouldLockExamOnViolation({
           violationCount: loaded.count,
-          maxViolations: effectiveBlockLimit,
+          maxViolations: config.maxViolations,
           violationAction: config.violationAction,
           isMobile,
         });
@@ -205,7 +190,7 @@ export function StudentExamStartedView({
       const nextCount = current.count + 1;
       const shouldLock = shouldLockExamOnViolation({
         violationCount: nextCount,
-        maxViolations: effectiveBlockLimit,
+        maxViolations: config.maxViolations,
         violationAction: config.violationAction,
         isMobile,
       });
@@ -228,63 +213,8 @@ export function StudentExamStartedView({
       } else {
         setActiveViolationType(type);
       }
-
-      // Report to PHP/MySQL registry server when active (server is authoritative for BLOCKED)
-      if (session.registryBacked && session.sessionToken) {
-        void reportExamViolation(
-          session.sessionToken,
-          { violation_type: type, description: reason },
-          effectiveBlockLimit
-        ).then((res) => {
-          if (res.outcome !== 'RECORDED') return;
-
-          const latest = violationHistoryRef.current;
-          const syncedCount = Math.max(latest.count, res.violationCount);
-          const lockedByServer = res.blocked || res.status === 'BLOCKED';
-
-          if (
-            syncedCount !== latest.count ||
-            (lockedByServer && latest.examStatus !== 'LOCKED')
-          ) {
-            const updated: ViolationHistory = {
-              ...latest,
-              count: syncedCount,
-              violationCount: syncedCount,
-              examStatus: lockedByServer ? 'LOCKED' : latest.examStatus,
-            };
-            violationHistoryRef.current = updated;
-            saveViolationHistory(config.examId, updated);
-            setViolationHistory(updated);
-          }
-
-          if (lockedByServer) {
-            setActiveViolationType(null);
-            setFullscreenFailed(false);
-            setBackNavigationWarning(false);
-            if (onServerBlocked) {
-              void exitAppFullscreen();
-              onServerBlocked({
-                message:
-                  res.message ||
-                  'Akses ujian diblokir karena batas pelanggaran tercapai. Hubungi Pengawas.',
-                blockReason: res.blockReason,
-                violationCount: res.violationCount,
-                blockLimit: res.blockLimit,
-              });
-            }
-          }
-        });
-      }
     },
-    [
-      config.examId,
-      config.violationAction,
-      effectiveBlockLimit,
-      isMobile,
-      onServerBlocked,
-      session.registryBacked,
-      session.sessionToken,
-    ]
+    [config.examId, config.maxViolations, config.violationAction, isMobile]
   );
 
   // Ensure student sees the warning immediately upon returning from another app/tab
@@ -395,87 +325,8 @@ export function StudentExamStartedView({
     setIframeReloadKey((key) => key + 1);
   };
 
-  // Periodic lightweight server status sync (detects server BLOCKED or admin UNBLOCK)
-  useEffect(() => {
-    if (!session.registryBacked || !session.sessionToken || isFinished) {
-      return;
-    }
-
-    let cancelled = false;
-    const token = session.sessionToken;
-
-    const syncStatus = async () => {
-      const res = await fetchExamSessionStatus(token);
-      if (cancelled) return;
-
-      if (res.outcome === 'OK') {
-        if (res.status === 'BLOCKED') {
-          const latest = violationHistoryRef.current;
-          const syncedCount = Math.max(latest.count, res.violationCount);
-          const lockedState: ViolationHistory = {
-            ...latest,
-            count: syncedCount,
-            violationCount: syncedCount,
-            examStatus: 'LOCKED',
-          };
-          violationHistoryRef.current = lockedState;
-          saveViolationHistory(config.examId, lockedState);
-          setViolationHistory(lockedState);
-
-          if (onServerBlocked) {
-            await exitAppFullscreen();
-            onServerBlocked({
-              message: 'Akses ujian diblokir. Hubungi Pengawas.',
-              blockReason: res.blockReason,
-              violationCount: res.violationCount,
-              blockLimit: res.blockLimit,
-              blockedAt: res.blockedAt,
-            });
-          }
-        } else if (
-          res.status === 'FINISHED' &&
-          violationHistoryRef.current.examStatus === 'LOCKED' &&
-          onServerUnblocked
-        ) {
-          onServerUnblocked();
-        }
-      } else if (
-        res.outcome === 'UNBLOCKED_OR_INVALID' &&
-        violationHistoryRef.current.examStatus === 'LOCKED' &&
-        onServerUnblocked
-      ) {
-        onServerUnblocked();
-      }
-    };
-
-    const intervalId = window.setInterval(() => {
-      void syncStatus();
-    }, 30000);
-
-    const handleFocus = () => {
-      void syncStatus();
-    };
-    window.addEventListener('focus', handleFocus);
-
-    return () => {
-      cancelled = true;
-      window.clearInterval(intervalId);
-      window.removeEventListener('focus', handleFocus);
-    };
-  }, [
-    config.examId,
-    isFinished,
-    onServerBlocked,
-    onServerUnblocked,
-    session.registryBacked,
-    session.sessionToken,
-  ]);
-
   const handleExitExam = async () => {
     if (!canShowExitButton(controlStatus)) return;
-    if (session.registryBacked && session.sessionToken) {
-      void fetchExamSessionStatus(session.sessionToken, { markFinished: true });
-    }
     await exitAppFullscreen();
     timer.markExamFinished();
   };
@@ -737,7 +588,7 @@ export function StudentExamStartedView({
             </div>
 
             <p className="mt-4 text-xs font-extrabold tracking-wider text-red-600">
-              PERINGATAN {effectiveBlockLimit}
+              PERINGATAN {config.maxViolations}
             </p>
 
             <h1
@@ -777,7 +628,7 @@ export function StudentExamStartedView({
               <div className="flex items-center justify-between gap-2 tabular-nums">
                 <span className="font-medium text-slate-600">Pelanggaran</span>
                 <strong className="font-extrabold text-red-700">
-                  {violationCount} / {effectiveBlockLimit}
+                  {violationCount} / {config.maxViolations}
                 </strong>
               </div>
               <div className="border-t border-red-200/70 pt-2 text-slate-700">
@@ -808,7 +659,7 @@ export function StudentExamStartedView({
   const activeWarningContent = activeViolationType
     ? getEscalatingWarningContent({
         violationCount,
-        maxViolations: effectiveBlockLimit,
+        maxViolations: config.maxViolations,
         violationType: activeViolationType,
       })
     : null;
@@ -824,6 +675,7 @@ export function StudentExamStartedView({
       data-exam-state="EXAM_STARTED"
       data-exam-status="ACTIVE"
       data-mobile-strict={isMobile ? 'true' : 'false'}
+      data-ultra-sensitive={config.security.ultraSensitiveMode ? 'true' : 'false'}
       data-fullscreen={isFullscreen ? 'true' : 'false'}
       data-violation-count={String(violationCount)}
       className={`exam-mode fixed inset-0 z-20 flex flex-col bg-white text-slate-900 ${
@@ -897,7 +749,11 @@ export function StudentExamStartedView({
               className="inline-flex items-center gap-1 text-[11px] font-bold tracking-wider text-amber-300 whitespace-nowrap"
             >
               <Lock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              {isMobile ? 'MODE UJIAN KETAT' : 'SECURE MODE'}
+              {isMobile
+                ? 'MODE UJIAN KETAT'
+                : config.security.ultraSensitiveMode
+                  ? 'ULTRA SENSITIVE'
+                  : 'SECURE MODE'}
             </span>
           )}
 
@@ -926,7 +782,7 @@ export function StudentExamStartedView({
             >
               Pelanggaran:{' '}
               <strong className="font-bold text-white">
-                {violationCount} / {effectiveBlockLimit}
+                {violationCount} / {config.maxViolations}
               </strong>
             </span>
           )}
@@ -1053,7 +909,7 @@ export function StudentExamStartedView({
               <p className="text-slate-600 tabular-nums">
                 Pelanggaran:{' '}
                 <strong className="font-extrabold text-amber-800">
-                  {violationCount} / {effectiveBlockLimit}
+                  {violationCount} / {config.maxViolations}
                 </strong>
               </p>
             </div>

@@ -4,7 +4,6 @@ import {
   CheckCircle2,
   Loader2,
   Play,
-  ShieldOff,
   UserCheck,
 } from 'lucide-react';
 import { Header } from '../components/Header';
@@ -19,26 +18,14 @@ import {
   type StudentEntryErrors,
 } from '../utils/examConfig';
 import {
-  clearStudentSession,
   createStudentSession,
   loadStudentSession,
   saveStudentSession,
   type StudentExamSession,
 } from '../utils/studentSession';
-import { collectDeviceTelemetry } from '../utils/deviceRegistry';
+import { requestAppFullscreen } from '../utils/examMode';
+import { loadViolationHistory } from '../utils/examSecurity';
 import {
-  buildRegisterSessionPayload,
-  fetchExamSessionStatus,
-  registerExamSession,
-} from '../utils/examRegistryApi';
-import { exitAppFullscreen, requestAppFullscreen } from '../utils/examMode';
-import {
-  clearViolationHistory,
-  loadViolationHistory,
-  saveViolationHistory,
-} from '../utils/examSecurity';
-import {
-  clearExamTimerState,
   initializeOrLoadExamTimer,
   isPersistedExamExpired,
   isValidExamDuration,
@@ -53,16 +40,7 @@ type StudentPageState =
   | 'INVALID'
   | 'INVALID_DURATION'
   | 'VERIFICATION'
-  | 'BLOCKED'
   | 'EXAM_STARTED';
-
-interface ServerBlockedInfo {
-  message: string;
-  blockReason?: string;
-  violationCount?: number;
-  blockLimit?: number;
-  blockedAt?: string;
-}
 
 interface StudentExamPageProps {
   encodedConfig: string;
@@ -89,18 +67,11 @@ export function StudentExamPage({ encodedConfig }: StudentExamPageProps) {
   });
   const [submitAttempted, setSubmitAttempted] = useState(false);
   const [isConfirmOpen, setIsConfirmOpen] = useState(false);
-  const [isStartingExam, setIsStartingExam] = useState(false);
-  const [startError, setStartError] = useState<string | null>(null);
-  const [blockedInfo, setBlockedInfo] = useState<ServerBlockedInfo | null>(null);
   const [initialFullscreenFailed, setInitialFullscreenFailed] = useState(false);
 
   useEffect(() => {
-    let cancelled = false;
     setPageState('LOADING');
     setIsConfirmOpen(false);
-    setIsStartingExam(false);
-    setStartError(null);
-    setBlockedInfo(null);
 
     const timer = window.setTimeout(() => {
       const decoded = decodeExamConfig(encodedConfig);
@@ -125,52 +96,6 @@ export function StudentExamPage({ encodedConfig }: StudentExamPageProps) {
       const persistedExpired = isPersistedExamExpired(decoded.examId);
 
       if (existingSession) {
-        // When server registry is active, validate authoritative server status on reload
-        if (existingSession.registryBacked && existingSession.sessionToken) {
-          void fetchExamSessionStatus(existingSession.sessionToken).then((res) => {
-            if (cancelled) return;
-
-            if (res.outcome === 'OK') {
-              if (res.status === 'BLOCKED') {
-                setFullName(existingSession.studentName);
-                setStudentId(existingSession.studentId);
-                setSelectedClass(existingSession.studentClass);
-                setBlockedInfo({
-                  message: 'Akses ujian diblokir. Hubungi Pengawas.',
-                  blockReason: res.blockReason,
-                  violationCount: res.violationCount,
-                  blockLimit: res.blockLimit,
-                  blockedAt: res.blockedAt,
-                });
-                setPageState('BLOCKED');
-                return;
-              }
-
-              if (res.status === 'FINISHED' && persistedViolation.examStatus === 'LOCKED') {
-                // Admin unblocked this session (BLOCKED -> FINISHED): allow fresh start
-                clearStudentSession(decoded.examId);
-                clearViolationHistory(decoded.examId);
-                clearExamTimerState(decoded.examId);
-                setActiveSession(null);
-                setPageState('VERIFICATION');
-                return;
-              }
-            } else if (res.outcome === 'UNBLOCKED_OR_INVALID') {
-              // Token invalidated by admin unblock: reset stale local lock & return to verification
-              clearStudentSession(decoded.examId);
-              clearViolationHistory(decoded.examId);
-              clearExamTimerState(decoded.examId);
-              setActiveSession(null);
-              setPageState('VERIFICATION');
-              return;
-            }
-
-            setActiveSession(existingSession);
-            setPageState('EXAM_STARTED');
-          });
-          return;
-        }
-
         setActiveSession(existingSession);
         setPageState('EXAM_STARTED');
       } else if (
@@ -194,10 +119,7 @@ export function StudentExamPage({ encodedConfig }: StudentExamPageProps) {
       }
     }, 150);
 
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
+    return () => window.clearTimeout(timer);
   }, [encodedConfig]);
 
   const entryInput = { fullName, studentId, selectedClass };
@@ -228,130 +150,34 @@ export function StudentExamPage({ encodedConfig }: StudentExamPageProps) {
       return;
     }
 
-    setStartError(null);
     setIsConfirmOpen(true);
   };
 
   const handleConfirmStartExam = async () => {
-    if (!config || !canStartExam || isStartingExam) return;
+    if (!config || !canStartExam) return;
     if (!isValidExamDuration(config.durationMinutes)) {
       setIsConfirmOpen(false);
       setPageState('INVALID_DURATION');
       return;
     }
 
-    setIsStartingExam(true);
-    setStartError(null);
-
-    // Trigger Fullscreen API synchronously inside the user gesture before awaiting network
-    const fullscreenPromise = config.security.fullscreen
-      ? requestAppFullscreen()
-      : Promise.resolve(true);
-
-    // STEP 1: Collect browser/device signal (NO IMEI) & register session to MySQL via PHP API
-    const deviceTelemetry = collectDeviceTelemetry();
-    const payload = buildRegisterSessionPayload(
-      config,
-      entryInput,
-      deviceTelemetry
-    );
-    const registration = await registerExamSession(payload);
-
-    if (registration.outcome === 'BLOCKED') {
-      await fullscreenPromise;
-      await exitAppFullscreen();
-      setIsStartingExam(false);
-      setIsConfirmOpen(false);
-      setBlockedInfo({
-        message: registration.message,
-        blockReason: registration.blockReason,
-        violationCount: registration.violationCount,
-        blockLimit: registration.blockLimit,
-        blockedAt: registration.blockedAt,
-      });
-      setPageState('BLOCKED');
-      return;
-    }
-
-    if (registration.outcome === 'EXPIRED') {
-      await fullscreenPromise;
-      await exitAppFullscreen();
-      setIsStartingExam(false);
-      setStartError(registration.message);
-      return;
-    }
-
-    if (registration.outcome === 'ERROR') {
-      await fullscreenPromise;
-      await exitAppFullscreen();
-      setIsStartingExam(false);
-      setStartError(registration.message);
-      return;
-    }
-
-    const session = createStudentSession(
-      config.examId,
-      entryInput,
-      registration.startedAt,
-      {
-        sessionUuid: registration.sessionUuid,
-        sessionToken: registration.sessionToken,
-        deviceUid: deviceTelemetry.device_uid,
-        registryBacked: registration.serverBacked,
-        blockLimit: registration.blockLimit,
-        warningLimit: registration.warningLimit,
-      }
-    );
+    const session = createStudentSession(config.examId, entryInput);
     saveStudentSession(session);
 
-    // Sync server violation count if resuming an existing active session on a new tab
-    if (registration.resumed && registration.violationCount > 0) {
-      const existingViolations = loadViolationHistory(config.examId);
-      if (registration.violationCount > existingViolations.count) {
-        saveViolationHistory(config.examId, {
-          ...existingViolations,
-          count: registration.violationCount,
-          violationCount: registration.violationCount,
-        });
-      }
+    // Always initialize timestamp-based exam timer immediately on YA, MULAI UJIAN
+    initializeOrLoadExamTimer(config.examId, config.durationMinutes, Date.now());
+
+    // Trigger Fullscreen API directly inside the user click gesture when enabled
+    if (config.security.fullscreen) {
+      const enteredFullscreen = await requestAppFullscreen();
+      setInitialFullscreenFailed(!enteredFullscreen);
+    } else {
+      setInitialFullscreenFailed(false);
     }
-
-    // Initialize timestamp-based exam timer (preserve server started_at when resuming)
-    const parsedStartedAt = Date.parse(registration.startedAt);
-    const timerStartMs =
-      registration.resumed && Number.isFinite(parsedStartedAt) && parsedStartedAt > 0
-        ? parsedStartedAt
-        : Date.now();
-    initializeOrLoadExamTimer(config.examId, config.durationMinutes, timerStartMs);
-
-    const enteredFullscreen = await fullscreenPromise;
-    setInitialFullscreenFailed(config.security.fullscreen && !enteredFullscreen);
 
     setActiveSession(session);
-    setIsStartingExam(false);
     setIsConfirmOpen(false);
     setPageState('EXAM_STARTED');
-  };
-
-  const handleServerBlockedDuringExam = (info: ServerBlockedInfo) => {
-    if (activeSession) {
-      setFullName(activeSession.studentName);
-      setStudentId(activeSession.studentId);
-      setSelectedClass(activeSession.studentClass);
-    }
-    setBlockedInfo(info);
-    setPageState('BLOCKED');
-  };
-
-  const handleServerUnblockedDuringExam = () => {
-    if (config) {
-      clearStudentSession(config.examId);
-      clearViolationHistory(config.examId);
-      clearExamTimerState(config.examId);
-    }
-    setActiveSession(null);
-    setBlockedInfo(null);
-    setPageState('VERIFICATION');
   };
 
   if (pageState === 'EXAM_STARTED' && config && activeSession) {
@@ -360,8 +186,6 @@ export function StudentExamPage({ encodedConfig }: StudentExamPageProps) {
         config={config}
         session={activeSession}
         initialFullscreenFailed={initialFullscreenFailed}
-        onServerBlocked={handleServerBlockedDuringExam}
-        onServerUnblocked={handleServerUnblockedDuringExam}
       />
     );
   }
@@ -435,77 +259,6 @@ export function StudentExamPage({ encodedConfig }: StudentExamPageProps) {
               <p className="mt-1.5 text-sm font-semibold text-slate-800">
                 Silakan hubungi panitia.
               </p>
-            </section>
-          </div>
-        )}
-
-        {pageState === 'BLOCKED' && config && (
-          <div
-            data-testid="exam-blocked-view"
-            className="mx-auto flex w-full max-w-[640px] flex-1 flex-col justify-center px-4 py-12"
-          >
-            <section
-              role="alert"
-              aria-labelledby="exam-blocked-title"
-              className="rounded-2xl border border-red-200 bg-white p-7 text-center shadow-xs sm:p-9"
-            >
-              <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-red-50 text-red-600">
-                <ShieldOff className="h-7 w-7" aria-hidden="true" />
-              </div>
-              <p className="mt-4 text-xs font-extrabold tracking-wider text-red-600">
-                STATUS: BLOCKED
-              </p>
-              <h1
-                id="exam-blocked-title"
-                className="mt-1.5 text-xl font-extrabold tracking-normal text-slate-950 sm:text-2xl"
-              >
-                AKSES UJIAN DIBLOKIR
-              </h1>
-              <p className="mt-2.5 text-sm font-semibold text-slate-800">
-                {blockedInfo?.message || 'Akses ujian diblokir. Hubungi Pengawas.'}
-              </p>
-              <p className="mt-1.5 text-sm leading-relaxed text-slate-600">
-                Anda tidak dapat membuat sesi baru sebelum Pengawas/Admin membuka
-                blokir akses ujian Anda.
-              </p>
-
-              <div className="mt-5 space-y-2 rounded-xl border border-red-200 bg-red-50/70 px-4 py-3.5 text-left text-xs sm:text-sm">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-medium text-slate-600">Ujian</span>
-                  <strong className="truncate font-bold text-slate-900">
-                    {config.examName}
-                  </strong>
-                </div>
-                {typeof blockedInfo?.violationCount === 'number' &&
-                  typeof blockedInfo?.blockLimit === 'number' && (
-                    <div className="flex items-center justify-between gap-2 tabular-nums">
-                      <span className="font-medium text-slate-600">
-                        Pelanggaran
-                      </span>
-                      <strong className="font-extrabold text-red-700">
-                        {blockedInfo.violationCount} / {blockedInfo.blockLimit}
-                      </strong>
-                    </div>
-                  )}
-                <div className="border-t border-red-200/70 pt-2 text-slate-700">
-                  <p className="truncate">
-                    Peserta:{' '}
-                    <strong className="font-bold text-slate-900">
-                      {fullName.trim() || '-'}
-                    </strong>
-                  </p>
-                  <p className="mt-0.5 tabular-nums">
-                    NIS/NISN:{' '}
-                    <strong className="font-mono font-bold text-slate-900">
-                      {studentId.trim() || '-'}
-                    </strong>{' '}
-                    · Kelas:{' '}
-                    <strong className="font-bold text-slate-900">
-                      {selectedClass || '-'}
-                    </strong>
-                  </p>
-                </div>
-              </div>
             </section>
           </div>
         )}
@@ -757,14 +510,7 @@ export function StudentExamPage({ encodedConfig }: StudentExamPageProps) {
           studentName={fullName}
           studentId={studentId}
           studentClass={selectedClass}
-          isSubmitting={isStartingExam}
-          errorMessage={startError}
-          onCancel={() => {
-            if (!isStartingExam) {
-              setStartError(null);
-              setIsConfirmOpen(false);
-            }
-          }}
+          onCancel={() => setIsConfirmOpen(false)}
           onConfirm={handleConfirmStartExam}
         />
       )}

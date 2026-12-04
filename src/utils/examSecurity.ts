@@ -9,10 +9,18 @@ import type { SecurityConfig, ViolationAction } from './examConfig';
 // Websites cannot block OS Home/Recent Apps buttons, OS screenshots,
 // screen recording, external devices, or detect which external app was opened.
 
+// External overlays (AI assistants, floating windows, chat bubbles, search overlays)
+// cannot be identified by app or package name from a web browser. Detection relies
+// strictly on real browser-observable signals: focus loss (document.hasFocus()),
+// window blur, visibilitychange, pagehide, fullscreenchange, Picture-in-Picture,
+// and non-keyboard viewport/multi-window changes.
+
 export type ViolationType =
   | 'APP_SWITCH'
   | 'TAB_SWITCH'
   | 'WINDOW_BLUR'
+  | 'EXTERNAL_OVERLAY'
+  | 'SPLIT_SCREEN'
   | 'FULLSCREEN_EXIT'
   | 'COPY'
   | 'PASTE'
@@ -71,11 +79,17 @@ export interface EscalatingWarningContent {
 
 export const VIOLATION_DEBOUNCE_MS = 1000;
 export const EXIT_EVENT_COOLDOWN_MS = 2000;
+export const KEYBOARD_VIEWPORT_MIN_DELTA_PX = 100;
+export const KEYBOARD_WIDTH_TOLERANCE_PX = 24;
+export const KEYBOARD_TRANSITION_GRACE_MS = 900;
+export const FOCUS_POLL_INTERVAL_MS = 400;
 
 export const EXIT_VIOLATION_TYPES: readonly ViolationType[] = [
   'APP_SWITCH',
   'TAB_SWITCH',
   'WINDOW_BLUR',
+  'EXTERNAL_OVERLAY',
+  'SPLIT_SCREEN',
   'FULLSCREEN_EXIT',
 ];
 
@@ -83,6 +97,8 @@ export const VALID_VIOLATION_TYPES: readonly ViolationType[] = [
   'APP_SWITCH',
   'TAB_SWITCH',
   'WINDOW_BLUR',
+  'EXTERNAL_OVERLAY',
+  'SPLIT_SCREEN',
   'FULLSCREEN_EXIT',
   'COPY',
   'PASTE',
@@ -97,6 +113,8 @@ export const VIOLATION_LABELS: Record<ViolationType, string> = {
   APP_SWITCH: 'MENINGGALKAN HALAMAN UJIAN (APP_SWITCH)',
   TAB_SWITCH: 'PINDAH TAB (TAB_SWITCH)',
   WINDOW_BLUR: 'KELUAR JENDELA UJIAN (WINDOW_BLUR)',
+  EXTERNAL_OVERLAY: 'OVERLAY / AKTIVITAS LUAR TERDETEKSI (EXTERNAL_OVERLAY)',
+  SPLIT_SCREEN: 'INDIKASI SPLIT SCREEN / MULTI WINDOW (SPLIT_SCREEN)',
   FULLSCREEN_EXIT: 'KELUAR LAYAR PENUH (FULLSCREEN_EXIT)',
   COPY: 'COPY',
   PASTE: 'PASTE',
@@ -150,7 +168,9 @@ export function hasAnyActiveSecurity(security: SecurityConfig): boolean {
       security.blockContextMenu ||
       security.blockSelection ||
       security.detectTabSwitch ||
-      security.detectFullscreenExit
+      security.detectFullscreenExit ||
+      security.ultraSensitiveMode ||
+      security.detectExternalOverlay
   );
 }
 
@@ -172,7 +192,13 @@ export function isViolationTypeEnabled(
     case 'APP_SWITCH':
     case 'TAB_SWITCH':
     case 'WINDOW_BLUR':
-      return security.detectTabSwitch;
+      return Boolean(security.detectTabSwitch || security.ultraSensitiveMode);
+    case 'EXTERNAL_OVERLAY':
+      return Boolean(
+        security.detectExternalOverlay || security.ultraSensitiveMode
+      );
+    case 'SPLIT_SCREEN':
+      return Boolean(security.ultraSensitiveMode);
     case 'FULLSCREEN_EXIT':
       return security.fullscreen && security.detectFullscreenExit;
     case 'DEVTOOLS_ATTEMPT':
@@ -251,8 +277,8 @@ export function shouldDebounceViolation(
 }
 
 /**
- * Shared cooldown across leave-page / focus / fullscreen-exit events
- * so one Home / Recent Apps / Fullscreen Exit action firing
+ * Shared cooldown across leave-page / focus / overlay / fullscreen-exit events
+ * so one Home / Recent Apps / External Overlay / Fullscreen Exit action firing
  * visibilitychange + blur + pagehide + fullscreenchange counts strictly as +1.
  */
 export function shouldSuppressExitEvent(
@@ -262,6 +288,428 @@ export function shouldSuppressExitEvent(
 ): boolean {
   if (lastExitEventAtMs <= 0) return false;
   return nowMs - lastExitEventAtMs < cooldownMs;
+}
+
+export interface IncidentCorrelationState {
+  lastExitEventAtMs: number;
+  lastViolation: LastViolationState;
+}
+
+export interface IncidentCorrelationResult {
+  allowRecord: boolean;
+  nextState: IncidentCorrelationState;
+}
+
+/**
+ * Unified single-incident correlator:
+ * Ensures rapid compound signals (blur + hidden + pagehide + fullscreenchange)
+ * from a single user/overlay gesture produce strictly ONE violation.
+ */
+export function evaluateIncidentCorrelation(
+  state: IncidentCorrelationState,
+  type: ViolationType,
+  nowMs: number,
+  options?: {
+    exitCooldownMs?: number;
+    debounceMs?: number;
+  }
+): IncidentCorrelationResult {
+  const exitCooldownMs = options?.exitCooldownMs ?? EXIT_EVENT_COOLDOWN_MS;
+  const debounceMs = options?.debounceMs ?? VIOLATION_DEBOUNCE_MS;
+
+  if (isExitViolationType(type)) {
+    if (shouldSuppressExitEvent(state.lastExitEventAtMs, nowMs, exitCooldownMs)) {
+      return { allowRecord: false, nextState: state };
+    }
+    return {
+      allowRecord: true,
+      nextState: {
+        lastExitEventAtMs: nowMs,
+        lastViolation: { type, timestamp: nowMs },
+      },
+    };
+  }
+
+  if (shouldDebounceViolation(state.lastViolation, type, nowMs, debounceMs)) {
+    return { allowRecord: false, nextState: state };
+  }
+
+  return {
+    allowRecord: true,
+    nextState: {
+      lastExitEventAtMs: state.lastExitEventAtMs,
+      lastViolation: { type, timestamp: nowMs },
+    },
+  };
+}
+
+export function isEditableElementInfo(
+  tagName?: string | null,
+  isContentEditable?: boolean
+): boolean {
+  if (isContentEditable) return true;
+  if (!tagName) return false;
+  const upper = tagName.toUpperCase();
+  return (
+    upper === 'INPUT' ||
+    upper === 'TEXTAREA' ||
+    upper === 'SELECT' ||
+    upper === 'IFRAME'
+  );
+}
+
+export interface ViewportDimensions {
+  width: number;
+  height: number;
+  outerWidth?: number;
+  outerHeight?: number;
+  screenAvailWidth?: number;
+  screenAvailHeight?: number;
+}
+
+export interface ViewportTransitionInput {
+  baseline: ViewportDimensions;
+  current: ViewportDimensions;
+  documentVisible: boolean;
+  documentHasFocus: boolean;
+  isMobile: boolean;
+  activeElementTag: string | null;
+  isContentEditable: boolean;
+  wasKeyboardOpen: boolean;
+  ultraSensitiveMode: boolean;
+}
+
+export interface ViewportTransitionDecision {
+  action: 'ALLOW' | 'VIOLATION';
+  reason:
+    | 'KEYBOARD_OPEN'
+    | 'KEYBOARD_CLOSE'
+    | 'ORIENTATION_CHANGE'
+    | 'NORMAL_RESIZE'
+    | 'SPLIT_SCREEN_INDICATION';
+  violationType: ViolationType | null;
+  keyboardOpen: boolean;
+  shouldRecalibrateBaseline: boolean;
+}
+
+/**
+ * Evaluates visualViewport / window resize events with strict Android Virtual Keyboard exemption.
+ * - Vertical-only viewport shrink while document is visible & input/iframe focused -> KEYBOARD_OPEN (ALLOW).
+ * - Vertical-only viewport restore after keyboard open -> KEYBOARD_CLOSE (ALLOW).
+ * - Portrait <-> Landscape rotation -> ORIENTATION_CHANGE (ALLOW + recalibrate baseline).
+ * - Significant horizontal width shrink or non-keyboard outer window split-screen shrink -> SPLIT_SCREEN (VIOLATION).
+ */
+export function evaluateViewportTransition(
+  input: ViewportTransitionInput
+): ViewportTransitionDecision {
+  const {
+    baseline,
+    current,
+    documentVisible,
+    documentHasFocus,
+    isMobile,
+    activeElementTag,
+    isContentEditable,
+    wasKeyboardOpen,
+    ultraSensitiveMode,
+  } = input;
+
+  if (!documentVisible || baseline.width <= 0 || baseline.height <= 0) {
+    return {
+      action: 'ALLOW',
+      reason: 'NORMAL_RESIZE',
+      violationType: null,
+      keyboardOpen: wasKeyboardOpen,
+      shouldRecalibrateBaseline: false,
+    };
+  }
+
+  const widthDelta = Math.abs(current.width - baseline.width);
+  const heightDrop = baseline.height - current.height;
+
+  // Detect portrait <-> landscape orientation change so rotation is never flagged as split-screen
+  const isOrientationSwap =
+    widthDelta > 80 &&
+    Math.abs(current.width - baseline.height) <= 110 &&
+    Math.abs(current.height - baseline.width) <= 110;
+
+  if (isOrientationSwap) {
+    return {
+      action: 'ALLOW',
+      reason: 'ORIENTATION_CHANGE',
+      violationType: null,
+      keyboardOpen: false,
+      shouldRecalibrateBaseline: true,
+    };
+  }
+
+  const isEditableFocused = isEditableElementInfo(
+    activeElementTag,
+    isContentEditable
+  );
+
+  // Android virtual keyboard opens: width stays unchanged, viewport height shrinks vertically while page stays visible
+  if (
+    widthDelta <= KEYBOARD_WIDTH_TOLERANCE_PX &&
+    heightDrop >= KEYBOARD_VIEWPORT_MIN_DELTA_PX
+  ) {
+    // Check if outer window itself shrank dramatically while NOT interacting with an input/iframe
+    // (indicates Android vertical split-screen rather than an IME keyboard).
+    const hasNonKeyboardOuterSplitShrink =
+      ultraSensitiveMode &&
+      isMobile &&
+      !isEditableFocused &&
+      !documentHasFocus &&
+      typeof current.outerHeight === 'number' &&
+      typeof baseline.outerHeight === 'number' &&
+      baseline.outerHeight > 0 &&
+      baseline.outerHeight - current.outerHeight >= 150 &&
+      typeof current.screenAvailHeight === 'number' &&
+      current.screenAvailHeight > 0 &&
+      current.outerHeight / current.screenAvailHeight < 0.72;
+
+    if (hasNonKeyboardOuterSplitShrink) {
+      return {
+        action: 'VIOLATION',
+        reason: 'SPLIT_SCREEN_INDICATION',
+        violationType: 'SPLIT_SCREEN',
+        keyboardOpen: false,
+        shouldRecalibrateBaseline: false,
+      };
+    }
+
+    return {
+      action: 'ALLOW',
+      reason: 'KEYBOARD_OPEN',
+      violationType: null,
+      keyboardOpen: true,
+      shouldRecalibrateBaseline: false,
+    };
+  }
+
+  // Android virtual keyboard closes: width unchanged, viewport height restores back near baseline
+  if (
+    wasKeyboardOpen &&
+    widthDelta <= KEYBOARD_WIDTH_TOLERANCE_PX &&
+    heightDrop < KEYBOARD_VIEWPORT_MIN_DELTA_PX / 2
+  ) {
+    return {
+      action: 'ALLOW',
+      reason: 'KEYBOARD_CLOSE',
+      violationType: null,
+      keyboardOpen: false,
+      shouldRecalibrateBaseline: false,
+    };
+  }
+
+  // Horizontal split-screen / multi-window / floating-window resize: width shrinks substantially
+  if (
+    ultraSensitiveMode &&
+    current.width < baseline.width * 0.78 &&
+    baseline.width - current.width >= 100
+  ) {
+    return {
+      action: 'VIOLATION',
+      reason: 'SPLIT_SCREEN_INDICATION',
+      violationType: 'SPLIT_SCREEN',
+      keyboardOpen: false,
+      shouldRecalibrateBaseline: false,
+    };
+  }
+
+  // If viewport grew larger (e.g. browser address bar hid or fullscreen entered), safely expand baseline
+  const grewLarger =
+    !wasKeyboardOpen &&
+    widthDelta <= KEYBOARD_WIDTH_TOLERANCE_PX &&
+    current.height > baseline.height + 20;
+
+  return {
+    action: 'ALLOW',
+    reason: 'NORMAL_RESIZE',
+    violationType: null,
+    keyboardOpen: wasKeyboardOpen,
+    shouldRecalibrateBaseline: grewLarger,
+  };
+}
+
+export type FocusLossTrigger =
+  | 'blur'
+  | 'visibility_hidden'
+  | 'pagehide'
+  | 'focus_poll'
+  | 'pip';
+
+export interface FocusLossEventInput {
+  trigger: FocusLossTrigger;
+  documentVisible: boolean;
+  documentHasFocus: boolean;
+  isMobile: boolean;
+  activeElementTag: string | null;
+  isContentEditable: boolean;
+  keyboardOpen: boolean;
+  msSinceKeyboardTransition: number;
+  security: SecurityConfig;
+}
+
+export interface FocusLossDecision {
+  action: 'ALLOW' | 'VIOLATION';
+  violationType: ViolationType | null;
+  reason: string;
+}
+
+/**
+ * Classifies browser-observable focus/visibility loss events.
+ * Flow for WINDOW BLUR:
+ *   WINDOW BLUR -> CHECK KEYBOARD / GOOGLE FORM IFRAME (with document.hasFocus())
+ *     YES => ALLOW
+ *     NO  => EXTERNAL_OVERLAY (when detectExternalOverlay / ultraSensitiveMode active)
+ *            or APP_SWITCH / WINDOW_BLUR
+ */
+export function classifyFocusLossEvent(
+  input: FocusLossEventInput
+): FocusLossDecision {
+  const {
+    trigger,
+    documentVisible,
+    documentHasFocus,
+    isMobile,
+    activeElementTag,
+    isContentEditable,
+    keyboardOpen,
+    msSinceKeyboardTransition,
+    security,
+  } = input;
+
+  if (trigger === 'pip') {
+    if (security.detectExternalOverlay || security.ultraSensitiveMode) {
+      return {
+        action: 'VIOLATION',
+        violationType: 'EXTERNAL_OVERLAY',
+        reason: 'Picture-in-Picture overlay detected',
+      };
+    }
+    return {
+      action: 'ALLOW',
+      violationType: null,
+      reason: 'External overlay detection disabled',
+    };
+  }
+
+  if (trigger === 'visibility_hidden' || trigger === 'pagehide') {
+    if (security.detectTabSwitch || security.ultraSensitiveMode) {
+      return {
+        action: 'VIOLATION',
+        violationType: isMobile ? 'APP_SWITCH' : 'TAB_SWITCH',
+        reason:
+          trigger === 'pagehide'
+            ? 'Exam page hidden (pagehide)'
+            : 'Exam page became hidden',
+      };
+    }
+    if (security.detectExternalOverlay) {
+      return {
+        action: 'VIOLATION',
+        violationType: 'EXTERNAL_OVERLAY',
+        reason: 'Exam page lost visibility',
+      };
+    }
+    return {
+      action: 'ALLOW',
+      violationType: null,
+      reason: 'Visibility monitoring disabled',
+    };
+  }
+
+  if (trigger === 'focus_poll') {
+    if (!documentVisible || documentHasFocus) {
+      return {
+        action: 'ALLOW',
+        violationType: null,
+        reason: 'Exam page retains focus',
+      };
+    }
+    if (security.detectExternalOverlay || security.ultraSensitiveMode) {
+      return {
+        action: 'VIOLATION',
+        violationType: 'EXTERNAL_OVERLAY',
+        reason:
+          'Browser lost focus while exam page remained visible (possible external or AI overlay)',
+      };
+    }
+    return {
+      action: 'ALLOW',
+      violationType: null,
+      reason: 'External overlay polling disabled',
+    };
+  }
+
+  // trigger === 'blur'
+  if (!documentVisible) {
+    return {
+      action: 'ALLOW',
+      violationType: null,
+      reason: 'Handled by visibility/pagehide transition',
+    };
+  }
+
+  const isEditableOrIframe = isEditableElementInfo(
+    activeElementTag,
+    isContentEditable
+  );
+  const recentKeyboardTransition =
+    msSinceKeyboardTransition >= 0 &&
+    msSinceKeyboardTransition <= KEYBOARD_TRANSITION_GRACE_MS;
+
+  // Clicking into Google Form iframe or typing with Android virtual keyboard keeps OS focus
+  // inside the browser window (document.hasFocus() === true). Always ALLOW.
+  if (
+    documentHasFocus &&
+    (isEditableOrIframe || keyboardOpen || recentKeyboardTransition)
+  ) {
+    return {
+      action: 'ALLOW',
+      violationType: null,
+      reason:
+        activeElementTag?.toUpperCase() === 'IFRAME'
+          ? 'Focus moved into embedded Google Form iframe'
+          : 'Virtual keyboard or editable input interaction active',
+    };
+  }
+
+  // Document still reports OS focus without leaving the window -> no external interruption
+  if (documentHasFocus) {
+    return {
+      action: 'ALLOW',
+      violationType: null,
+      reason: 'Window retained focus',
+    };
+  }
+
+  // Document remained visible BUT browser lost OS focus (!documentHasFocus):
+  // strong observable indicator of external overlay, AI assistant overlay,
+  // chat bubble, floating window, or window switch.
+  if (security.detectExternalOverlay || security.ultraSensitiveMode) {
+    return {
+      action: 'VIOLATION',
+      violationType: 'EXTERNAL_OVERLAY',
+      reason:
+        'External overlay or focus loss detected while exam page remained visible',
+    };
+  }
+
+  if (security.detectTabSwitch) {
+    return {
+      action: 'VIOLATION',
+      violationType: isMobile ? 'APP_SWITCH' : 'WINDOW_BLUR',
+      reason: 'Exam window lost focus',
+    };
+  }
+
+  return {
+    action: 'ALLOW',
+    violationType: null,
+    reason: 'Focus loss monitoring disabled',
+  };
 }
 
 export function shouldLockExamOnViolation(options: {
@@ -298,6 +746,33 @@ export function getEscalatingWarningContent(options: {
           ? 'Peringatan terakhir akan menyebabkan ujian dikunci.'
           : 'Aktifkan kembali mode layar penuh untuk melanjutkan ujian.',
       isFullscreenExit: true,
+    };
+  }
+
+  if (
+    violationType === 'EXTERNAL_OVERLAY' ||
+    violationType === 'SPLIT_SCREEN'
+  ) {
+    const isPenultimate = violationCount === maxViolations - 1;
+    const title =
+      violationCount <= 1
+        ? 'PERINGATAN 1'
+        : violationCount === 2
+          ? 'PERINGATAN 2'
+          : `PERINGATAN ${violationCount}`;
+
+    return {
+      title,
+      primaryMessage:
+        violationType === 'SPLIT_SCREEN'
+          ? 'Indikasi split-screen atau jendela mengambang terdeteksi.'
+          : 'Aktivitas di luar halaman ujian terdeteksi.',
+      secondaryMessage:
+        'Jangan membuka overlay, asisten, atau aplikasi lain selama ujian berlangsung. Silakan kembali fokus ke halaman ujian.',
+      warningFooter: isPenultimate
+        ? 'Peringatan terakhir akan menyebabkan ujian dikunci.'
+        : undefined,
+      isFullscreenExit: false,
     };
   }
 
@@ -509,16 +984,5 @@ export function saveViolationHistory(
     return true;
   } catch {
     return false;
-  }
-}
-
-export function clearViolationHistory(examId: string): void {
-  if (typeof window === 'undefined' || !window.sessionStorage) {
-    return;
-  }
-  try {
-    window.sessionStorage.removeItem(getViolationStorageKey(examId));
-  } catch {
-    // Ignore storage removal errors
   }
 }

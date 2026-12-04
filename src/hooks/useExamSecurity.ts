@@ -3,16 +3,18 @@ import type { ExamConfig } from '../utils/examConfig';
 import { isDocumentFullscreen, saveTabSwitchEvent } from '../utils/examMode';
 import {
   EXIT_EVENT_COOLDOWN_MS,
+  FOCUS_POLL_INTERVAL_MS,
   VIOLATION_DEBOUNCE_MS,
+  classifyFocusLossEvent,
+  evaluateIncidentCorrelation,
   evaluateSecurityKeydown,
+  evaluateViewportTransition,
   hasAnyActiveSecurity,
-  isExitViolationType,
   isViolationTypeEnabled,
-  shouldDebounceViolation,
-  shouldSuppressExitEvent,
-  type LastViolationState,
+  type IncidentCorrelationState,
   type ViolationEventInput,
   type ViolationType,
+  type ViewportDimensions,
 } from '../utils/examSecurity';
 
 // Google Form is cross-origin.
@@ -22,7 +24,9 @@ import {
 //
 // Browser-based security is deterrence and detection only.
 // Websites cannot block OS Home/Recent Apps buttons, OS screenshots,
-// screen recording, external devices, or detect which external app was opened.
+// screen recording, external devices, or read Android app/package names
+// of external overlays. External overlay monitoring uses only genuine
+// browser-observable focus, visibility, fullscreen, PiP, and viewport signals.
 
 interface UseExamSecurityOptions {
   config: ExamConfig;
@@ -36,6 +40,38 @@ interface UseExamSecurityOptions {
 
 const BLUR_SETTLE_DELAY_MS = 80;
 
+function readCurrentViewportDimensions(): ViewportDimensions {
+  const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+  const width =
+    vv && Number.isFinite(vv.width) && vv.width > 0
+      ? Math.round(vv.width)
+      : window.innerWidth;
+  const height =
+    vv && Number.isFinite(vv.height) && vv.height > 0
+      ? Math.round(vv.height)
+      : window.innerHeight;
+
+  return {
+    width,
+    height,
+    outerWidth: window.outerWidth,
+    outerHeight: window.outerHeight,
+    screenAvailWidth: window.screen?.availWidth,
+    screenAvailHeight: window.screen?.availHeight,
+  };
+}
+
+function getActiveElementMeta(): {
+  tagName: string | null;
+  isContentEditable: boolean;
+} {
+  const active = document.activeElement as HTMLElement | null;
+  return {
+    tagName: active?.tagName ?? null,
+    isContentEditable: Boolean(active?.isContentEditable),
+  };
+}
+
 export function useExamSecurity({
   config,
   isExamStarted,
@@ -48,14 +84,17 @@ export function useExamSecurity({
   const onViolationRef = useRef(onViolation);
   const onReturnFromLeaveRef = useRef(onReturnFromLeave);
   const onFullscreenChangeRef = useRef(onFullscreenChange);
-  const lastViolationRef = useRef<LastViolationState>({
-    type: null,
-    timestamp: 0,
+  const correlationRef = useRef<IncidentCorrelationState>({
+    lastExitEventAtMs: 0,
+    lastViolation: { type: null, timestamp: 0 },
   });
-  const lastExitEventAtRef = useRef<number>(0);
   const leftPageRef = useRef<boolean>(false);
   const pendingReturnTypeRef = useRef<ViolationType | null>(null);
   const wasFullscreenRef = useRef<boolean>(isDocumentFullscreen());
+  const keyboardOpenRef = useRef<boolean>(false);
+  const lastKeyboardTransitionAtRef = useRef<number>(0);
+  const baselineViewportRef = useRef<ViewportDimensions | null>(null);
+  const hadWindowFocusRef = useRef<boolean>(true);
 
   useEffect(() => {
     onViolationRef.current = onViolation;
@@ -79,6 +118,9 @@ export function useExamSecurity({
     blockSelection,
     detectTabSwitch,
     detectFullscreenExit,
+    timer,
+    ultraSensitiveMode,
+    detectExternalOverlay,
   } = security;
 
   useEffect(() => {
@@ -94,13 +136,27 @@ export function useExamSecurity({
       blockSelection,
       detectTabSwitch,
       detectFullscreenExit,
-      timer: security.timer,
+      timer,
+      ultraSensitiveMode,
+      detectExternalOverlay,
     };
 
     const anySecurityActive = hasAnyActiveSecurity(activeSecurityConfig);
+    const focusMonitorEnabled = Boolean(
+      detectTabSwitch || detectExternalOverlay || ultraSensitiveMode
+    );
+    const overlayMonitorEnabled = Boolean(
+      detectExternalOverlay || ultraSensitiveMode
+    );
+
     wasFullscreenRef.current = isDocumentFullscreen();
+    baselineViewportRef.current = readCurrentViewportDimensions();
+    keyboardOpenRef.current = false;
+    hadWindowFocusRef.current =
+      typeof document.hasFocus === 'function' ? document.hasFocus() : true;
 
     let pendingBlurTimer: number | null = null;
+    let focusPollInterval: number | null = null;
 
     const clearPendingBlur = () => {
       if (pendingBlurTimer !== null) {
@@ -111,10 +167,10 @@ export function useExamSecurity({
 
     /**
      * Single Violation Coordinator:
-     * Priority order: visibilitychange -> pagehide -> blur -> fullscreenchange.
-     * - Exit-group events (APP_SWITCH, TAB_SWITCH, WINDOW_BLUR, FULLSCREEN_EXIT)
-     *   share a 2000ms cooldown so one Home/Recent Apps/Fullscreen Exit gesture
-     *   never counts more than +1.
+     * Priority order: visibilitychange -> pagehide -> blur / focus_poll / pip -> fullscreenchange -> split_screen.
+     * - Exit/focus/overlay/fullscreen/split-screen events share a single 2000ms cooldown
+     *   so one Home / Recent Apps / External Overlay / Fullscreen Exit incident firing
+     *   blur + visibilitychange + pagehide + fullscreenchange counts strictly as +1.
      * - Action events (COPY, PASTE, CUT, etc.) use a 1000ms same-type debounce
      *   so keydown + clipboard event counts strictly as +1.
      */
@@ -123,34 +179,21 @@ export function useExamSecurity({
       if (!isViolationTypeEnabled(type, activeSecurityConfig)) return;
 
       const now = Date.now();
-
-      if (isExitViolationType(type)) {
-        if (
-          shouldSuppressExitEvent(
-            lastExitEventAtRef.current,
-            now,
-            EXIT_EVENT_COOLDOWN_MS
-          )
-        ) {
-          return;
+      const correlation = evaluateIncidentCorrelation(
+        correlationRef.current,
+        type,
+        now,
+        {
+          exitCooldownMs: EXIT_EVENT_COOLDOWN_MS,
+          debounceMs: VIOLATION_DEBOUNCE_MS,
         }
-        lastExitEventAtRef.current = now;
-      } else if (
-        shouldDebounceViolation(
-          lastViolationRef.current,
-          type,
-          now,
-          VIOLATION_DEBOUNCE_MS
-        )
-      ) {
+      );
+
+      if (!correlation.allowRecord) {
         return;
       }
 
-      lastViolationRef.current = {
-        type,
-        timestamp: now,
-      };
-
+      correlationRef.current = correlation.nextState;
       onViolationRef.current({ type, reason });
     };
 
@@ -218,21 +261,91 @@ export function useExamSecurity({
       }
     };
 
-    // Priority 1: visibilitychange (most reliable on Android/iOS Home, Recent Apps, App Switch)
+    // Android virtual keyboard & split-screen viewport monitor
+    // Virtual keyboard open/close -> ALLOW (zero warning, zero violation)
+    // Portrait <-> Landscape rotation -> ALLOW + recalibrate baseline
+    // Horizontal / non-keyboard split-screen -> SPLIT_SCREEN violation (when ultraSensitiveMode enabled)
+    const handleViewportChange = () => {
+      if (!isExamStarted || isLocked) return;
+
+      const current = readCurrentViewportDimensions();
+      const baseline = baselineViewportRef.current ?? current;
+      const activeMeta = getActiveElementMeta();
+
+      const decision = evaluateViewportTransition({
+        baseline,
+        current,
+        documentVisible: document.visibilityState === 'visible',
+        documentHasFocus:
+          typeof document.hasFocus === 'function' ? document.hasFocus() : true,
+        isMobile,
+        activeElementTag: activeMeta.tagName,
+        isContentEditable: activeMeta.isContentEditable,
+        wasKeyboardOpen: keyboardOpenRef.current,
+        ultraSensitiveMode,
+      });
+
+      keyboardOpenRef.current = decision.keyboardOpen;
+
+      if (
+        decision.reason === 'KEYBOARD_OPEN' ||
+        decision.reason === 'KEYBOARD_CLOSE'
+      ) {
+        lastKeyboardTransitionAtRef.current = Date.now();
+      }
+
+      if (decision.shouldRecalibrateBaseline) {
+        baselineViewportRef.current = current;
+      }
+
+      if (decision.action === 'VIOLATION' && decision.violationType) {
+        registerViolation({
+          type: decision.violationType,
+          reason: 'Split-screen or multi-window resize indication detected',
+        });
+      }
+    };
+
+    const handleOrientationChange = () => {
+      keyboardOpenRef.current = false;
+      window.setTimeout(() => {
+        baselineViewportRef.current = readCurrentViewportDimensions();
+      }, 250);
+    };
+
+    // Priority 1: visibilitychange (most reliable on Android/iOS Home, Recent Apps, App Switch, Tab Switch)
     const handleVisibilityChange = () => {
-      if (!isExamStarted || !detectTabSwitch) return;
+      if (!isExamStarted || !focusMonitorEnabled) return;
 
       if (document.visibilityState === 'hidden') {
         clearPendingBlur();
-        const leaveType: ViolationType = isMobile ? 'APP_SWITCH' : 'TAB_SWITCH';
-        leftPageRef.current = true;
-        pendingReturnTypeRef.current = leaveType;
-        saveTabSwitchEvent(examId);
-        registerViolation({
-          type: leaveType,
-          reason: 'Exam page became hidden',
+        hadWindowFocusRef.current = false;
+        const activeMeta = getActiveElementMeta();
+        const decision = classifyFocusLossEvent({
+          trigger: 'visibility_hidden',
+          documentVisible: false,
+          documentHasFocus: false,
+          isMobile,
+          activeElementTag: activeMeta.tagName,
+          isContentEditable: activeMeta.isContentEditable,
+          keyboardOpen: keyboardOpenRef.current,
+          msSinceKeyboardTransition:
+            Date.now() - lastKeyboardTransitionAtRef.current,
+          security: activeSecurityConfig,
         });
+
+        if (decision.action === 'VIOLATION' && decision.violationType) {
+          leftPageRef.current = true;
+          pendingReturnTypeRef.current = decision.violationType;
+          saveTabSwitchEvent(examId);
+          registerViolation({
+            type: decision.violationType,
+            reason: decision.reason,
+          });
+        }
       } else if (document.visibilityState === 'visible') {
+        hadWindowFocusRef.current =
+          typeof document.hasFocus === 'function' ? document.hasFocus() : true;
         if (leftPageRef.current) {
           const returnType =
             pendingReturnTypeRef.current ??
@@ -246,20 +359,38 @@ export function useExamSecurity({
 
     // Priority 2: pagehide / pageshow (mobile BFCache & browser background transitions)
     const handlePageHide = () => {
-      if (!isExamStarted || !detectTabSwitch) return;
+      if (!isExamStarted || !focusMonitorEnabled) return;
       clearPendingBlur();
-      const leaveType: ViolationType = isMobile ? 'APP_SWITCH' : 'TAB_SWITCH';
-      leftPageRef.current = true;
-      pendingReturnTypeRef.current = leaveType;
-      saveTabSwitchEvent(examId);
-      registerViolation({
-        type: leaveType,
-        reason: 'Exam page hidden (pagehide)',
+      hadWindowFocusRef.current = false;
+      const activeMeta = getActiveElementMeta();
+      const decision = classifyFocusLossEvent({
+        trigger: 'pagehide',
+        documentVisible: false,
+        documentHasFocus: false,
+        isMobile,
+        activeElementTag: activeMeta.tagName,
+        isContentEditable: activeMeta.isContentEditable,
+        keyboardOpen: keyboardOpenRef.current,
+        msSinceKeyboardTransition:
+          Date.now() - lastKeyboardTransitionAtRef.current,
+        security: activeSecurityConfig,
       });
+
+      if (decision.action === 'VIOLATION' && decision.violationType) {
+        leftPageRef.current = true;
+        pendingReturnTypeRef.current = decision.violationType;
+        saveTabSwitchEvent(examId);
+        registerViolation({
+          type: decision.violationType,
+          reason: decision.reason,
+        });
+      }
     };
 
     const handlePageShow = () => {
-      if (!isExamStarted || !detectTabSwitch) return;
+      if (!isExamStarted || !focusMonitorEnabled) return;
+      hadWindowFocusRef.current =
+        typeof document.hasFocus === 'function' ? document.hasFocus() : true;
       if (leftPageRef.current && document.visibilityState === 'visible') {
         const returnType =
           pendingReturnTypeRef.current ??
@@ -270,51 +401,104 @@ export function useExamSecurity({
       }
     };
 
-    // Priority 3: window blur / focus (with 80ms settle window to avoid double-count & iframe false positive)
+    // Priority 3: window blur / focus
+    // Flow: WINDOW BLUR -> CHECK KEYBOARD & IFRAME FOCUS (document.hasFocus())
+    //   YES (typing / Android keyboard / clicking inside Google Form) => ALLOW
+    //   NO  (!document.hasFocus() while visible: external overlay / AI assistant / chat bubble / floating window) => EXTERNAL_OVERLAY
     const handleWindowBlur = () => {
-      if (!isExamStarted || !detectTabSwitch) return;
+      if (!isExamStarted || !focusMonitorEnabled) return;
       if (document.visibilityState === 'hidden') return;
-
-      // Ignore focus shifting cleanly into the embedded Google Form iframe
-      if (document.activeElement?.tagName === 'IFRAME') {
-        return;
-      }
 
       clearPendingBlur();
       pendingBlurTimer = window.setTimeout(() => {
         pendingBlurTimer = null;
         if (document.visibilityState === 'hidden') return;
-        if (document.activeElement?.tagName === 'IFRAME') return;
 
-        const blurType: ViolationType = isMobile ? 'APP_SWITCH' : 'WINDOW_BLUR';
-        leftPageRef.current = true;
-        pendingReturnTypeRef.current = blurType;
-        registerViolation({
-          type: blurType,
-          reason: 'Exam window lost focus',
+        const activeMeta = getActiveElementMeta();
+        const hasFocus =
+          typeof document.hasFocus === 'function' ? document.hasFocus() : false;
+
+        const decision = classifyFocusLossEvent({
+          trigger: 'blur',
+          documentVisible: true,
+          documentHasFocus: hasFocus,
+          isMobile,
+          activeElementTag: activeMeta.tagName,
+          isContentEditable: activeMeta.isContentEditable,
+          keyboardOpen: keyboardOpenRef.current,
+          msSinceKeyboardTransition:
+            Date.now() - lastKeyboardTransitionAtRef.current,
+          security: activeSecurityConfig,
         });
+
+        if (decision.action === 'VIOLATION' && decision.violationType) {
+          hadWindowFocusRef.current = false;
+          leftPageRef.current = true;
+          pendingReturnTypeRef.current = decision.violationType;
+          registerViolation({
+            type: decision.violationType,
+            reason: decision.reason,
+          });
+        }
       }, BLUR_SETTLE_DELAY_MS);
     };
 
     const handleWindowFocus = () => {
       clearPendingBlur();
+      hadWindowFocusRef.current = true;
       if (leftPageRef.current && document.visibilityState === 'visible') {
         const returnType =
           pendingReturnTypeRef.current ??
-          (isMobile ? 'APP_SWITCH' : 'WINDOW_BLUR');
+          (overlayMonitorEnabled
+            ? 'EXTERNAL_OVERLAY'
+            : isMobile
+              ? 'APP_SWITCH'
+              : 'WINDOW_BLUR');
         leftPageRef.current = false;
         pendingReturnTypeRef.current = null;
         onReturnFromLeaveRef.current?.(returnType);
       }
     };
 
-    // Priority 4: fullscreenchange (deduplicated with exit cooldown against Home/visibilitychange)
+    // Picture-in-Picture attempt listener (best-effort browser signal)
+    const handleEnterPiP = () => {
+      if (!isExamStarted || !overlayMonitorEnabled) return;
+      const activeMeta = getActiveElementMeta();
+      const decision = classifyFocusLossEvent({
+        trigger: 'pip',
+        documentVisible: document.visibilityState === 'visible',
+        documentHasFocus:
+          typeof document.hasFocus === 'function' ? document.hasFocus() : true,
+        isMobile,
+        activeElementTag: activeMeta.tagName,
+        isContentEditable: activeMeta.isContentEditable,
+        keyboardOpen: keyboardOpenRef.current,
+        msSinceKeyboardTransition:
+          Date.now() - lastKeyboardTransitionAtRef.current,
+        security: activeSecurityConfig,
+      });
+
+      if (decision.action === 'VIOLATION' && decision.violationType) {
+        registerViolation({
+          type: decision.violationType,
+          reason: decision.reason,
+        });
+      }
+    };
+
+    // Priority 4: fullscreenchange (deduplicated with exit cooldown against Home/visibilitychange/overlay)
     const handleFullscreenChange = () => {
       const active = isDocumentFullscreen();
       onFullscreenChangeRef.current?.(active);
 
       if (active) {
         wasFullscreenRef.current = true;
+        // Recalibrate baseline viewport once fullscreen finishes settling
+        window.setTimeout(() => {
+          if (!keyboardOpenRef.current) {
+            baselineViewportRef.current = readCurrentViewportDimensions();
+          }
+        }, 200);
       } else if (wasFullscreenRef.current) {
         wasFullscreenRef.current = false;
         if (fullscreen && detectFullscreenExit) {
@@ -345,12 +529,64 @@ export function useExamSecurity({
     if (anySecurityActive) {
       document.addEventListener('keydown', handleKeyDown, true);
     }
-    if (detectTabSwitch) {
+    if (focusMonitorEnabled) {
       document.addEventListener('visibilitychange', handleVisibilityChange);
       window.addEventListener('pagehide', handlePageHide);
       window.addEventListener('pageshow', handlePageShow);
       window.addEventListener('blur', handleWindowBlur);
       window.addEventListener('focus', handleWindowFocus);
+    }
+    if (overlayMonitorEnabled) {
+      document.addEventListener('enterpictureinpicture', handleEnterPiP, true);
+      window.addEventListener('resize', handleViewportChange);
+      window.addEventListener('orientationchange', handleOrientationChange);
+      window.visualViewport?.addEventListener('resize', handleViewportChange);
+
+      // Lightweight OS-focus monitor: catches external / AI overlays that steal focus
+      // while student focus was already inside the cross-origin Google Form iframe
+      // (where Chrome Android may not fire a second window.blur on the parent window).
+      // Virtual keyboards keep document.hasFocus() === true, so typing is never flagged.
+      focusPollInterval = window.setInterval(() => {
+        if (!isExamStarted || isLocked) return;
+        if (document.visibilityState !== 'visible') return;
+        if (typeof document.hasFocus !== 'function') return;
+
+        const currentlyFocused = document.hasFocus();
+        if (hadWindowFocusRef.current && !currentlyFocused) {
+          hadWindowFocusRef.current = false;
+          const activeMeta = getActiveElementMeta();
+          const decision = classifyFocusLossEvent({
+            trigger: 'focus_poll',
+            documentVisible: true,
+            documentHasFocus: false,
+            isMobile,
+            activeElementTag: activeMeta.tagName,
+            isContentEditable: activeMeta.isContentEditable,
+            keyboardOpen: keyboardOpenRef.current,
+            msSinceKeyboardTransition:
+              Date.now() - lastKeyboardTransitionAtRef.current,
+            security: activeSecurityConfig,
+          });
+
+          if (decision.action === 'VIOLATION' && decision.violationType) {
+            leftPageRef.current = true;
+            pendingReturnTypeRef.current = decision.violationType;
+            registerViolation({
+              type: decision.violationType,
+              reason: decision.reason,
+            });
+          }
+        } else if (!hadWindowFocusRef.current && currentlyFocused) {
+          hadWindowFocusRef.current = true;
+          if (leftPageRef.current) {
+            const returnType =
+              pendingReturnTypeRef.current ?? 'EXTERNAL_OVERLAY';
+            leftPageRef.current = false;
+            pendingReturnTypeRef.current = null;
+            onReturnFromLeaveRef.current?.(returnType);
+          }
+        }
+      }, FOCUS_POLL_INTERVAL_MS);
     }
     if (fullscreen) {
       document.addEventListener('fullscreenchange', handleFullscreenChange);
@@ -362,6 +598,10 @@ export function useExamSecurity({
 
     return () => {
       clearPendingBlur();
+      if (focusPollInterval !== null) {
+        window.clearInterval(focusPollInterval);
+        focusPollInterval = null;
+      }
       if (blockCopy) {
         document.removeEventListener('copy', handleCopy, true);
       }
@@ -380,12 +620,25 @@ export function useExamSecurity({
       if (anySecurityActive) {
         document.removeEventListener('keydown', handleKeyDown, true);
       }
-      if (detectTabSwitch) {
+      if (focusMonitorEnabled) {
         document.removeEventListener('visibilitychange', handleVisibilityChange);
         window.removeEventListener('pagehide', handlePageHide);
         window.removeEventListener('pageshow', handlePageShow);
         window.removeEventListener('blur', handleWindowBlur);
         window.removeEventListener('focus', handleWindowFocus);
+      }
+      if (overlayMonitorEnabled) {
+        document.removeEventListener(
+          'enterpictureinpicture',
+          handleEnterPiP,
+          true
+        );
+        window.removeEventListener('resize', handleViewportChange);
+        window.removeEventListener('orientationchange', handleOrientationChange);
+        window.visualViewport?.removeEventListener(
+          'resize',
+          handleViewportChange
+        );
       }
       if (fullscreen) {
         document.removeEventListener('fullscreenchange', handleFullscreenChange);
@@ -408,6 +661,8 @@ export function useExamSecurity({
     blockSelection,
     detectTabSwitch,
     detectFullscreenExit,
-    security.timer,
+    timer,
+    ultraSensitiveMode,
+    detectExternalOverlay,
   ]);
 }

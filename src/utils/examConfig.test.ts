@@ -22,9 +22,13 @@ import {
   resolveActiveExamOverlay,
 } from './examMode';
 import {
+  VIOLATION_LABELS,
   appendViolationRecord,
+  classifyFocusLossEvent,
   createEmptyViolationHistory,
+  evaluateIncidentCorrelation,
   evaluateSecurityKeydown,
+  evaluateViewportTransition,
   getEscalatingWarningContent,
   getViolationStorageKey,
   hasAnyActiveSecurity,
@@ -35,6 +39,7 @@ import {
   shouldDebounceViolation,
   shouldLockExamOnViolation,
   shouldSuppressExitEvent,
+  type IncidentCorrelationState,
 } from './examSecurity';
 import { createStudentSession, parseStudentSession } from './studentSession';
 import {
@@ -46,16 +51,6 @@ import {
   isValidExamDuration,
   resolveExamControlStatus,
 } from './examTimer';
-import {
-  createDeviceUid,
-  isValidDeviceUid,
-  parseUserAgentMetadata,
-} from './deviceRegistry';
-import {
-  buildRegisterSessionPayload,
-  parseRegisterSessionResponse,
-  parseViolationResponse,
-} from './examRegistryApi';
 
 const validFormInput: ExamFormInput = {
   examName: 'PAS Informatika Semester 1',
@@ -350,6 +345,8 @@ test('examSecurity respects per-flag configuration including all-off mode', () =
     detectTabSwitch: false,
     detectFullscreenExit: false,
     timer: false,
+    ultraSensitiveMode: false,
+    detectExternalOverlay: false,
   };
 
   assert.equal(hasAnyActiveSecurity(allOff), false);
@@ -393,6 +390,8 @@ test('evaluateSecurityKeydown selectively blocks shortcuts while preserving norm
     detectTabSwitch: false,
     detectFullscreenExit: false,
     timer: false,
+    ultraSensitiveMode: false,
+    detectExternalOverlay: false,
   };
 
   // Clipboard & selection shortcuts
@@ -778,211 +777,278 @@ test('EXIT CONTROL enforces exit button strictly on EXAM_EXPIRED and guards EXAM
   );
 });
 
-test('STEP 1 deviceRegistry creates STANSA-<uuid> signal and parses device/browser metadata without IMEI', () => {
-  const uid = createDeviceUid();
-  assert.equal(isValidDeviceUid(uid), true);
-  assert.ok(uid.startsWith('STANSA-'));
-  assert.equal(isValidDeviceUid('invalid-uid'), false);
-  assert.equal(isValidDeviceUid(''), false);
-
-  const androidMeta = parseUserAgentMetadata(
-    'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.6478.122 Mobile Safari/537.36'
-  );
-  assert.deepEqual(androidMeta, {
-    device_type: 'mobile',
-    operating_system: 'Android 14',
-    browser: 'Chrome',
-    browser_version: '126.0.6478.122',
-  });
-
-  const ipadMeta = parseUserAgentMetadata(
-    'Mozilla/5.0 (iPad; CPU OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1'
-  );
-  assert.deepEqual(ipadMeta, {
-    device_type: 'tablet',
-    operating_system: 'iOS 17.4',
-    browser: 'Safari',
-    browser_version: '17.4',
-  });
-
-  const desktopMeta = parseUserAgentMetadata(
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Edg/126.0.2592.68'
-  );
-  assert.deepEqual(desktopMeta, {
-    device_type: 'desktop',
-    operating_system: 'Windows 10/11',
-    browser: 'Edge',
-    browser_version: '126.0.2592.68',
-  });
-});
-
-test('STEP 1 examRegistryApi builds payload without frontend IP/IMEI and parses ACTIVE / BLOCKED / ERROR responses', () => {
-  const sampleConfig: ExamConfig = {
-    examId: 'stansa-reg001',
-    examName: 'PAS Informatika Kelas IX',
-    level: 'IX',
-    classes: ['IX A', 'IX B'],
-    googleFormUrl: 'https://docs.google.com/forms/d/e/1FAIpQLSeDemo/viewform',
-    durationMinutes: 90,
-    security: { ...DEFAULT_SECURITY_CONFIG },
+test('decodeExamConfig maintains backward compatibility with legacy encoded exam links missing Ultra Sensitive fields', () => {
+  const legacyPayload = {
+    examId: 'stansa-legacy01',
+    examName: 'PTS IPA Legacy',
+    level: 'VIII',
+    classes: ['VIII A'],
+    googleFormUrl: 'https://docs.google.com/forms/d/e/1FAIpQLSeLegacy/viewform',
+    durationMinutes: 60,
+    security: {
+      fullscreen: true,
+      blockCopy: true,
+      blockPaste: true,
+      blockCut: true,
+      blockContextMenu: true,
+      blockSelection: true,
+      detectTabSwitch: true,
+      detectFullscreenExit: true,
+      timer: true,
+    },
     maxViolations: 3,
     violationAction: 'lock',
   };
 
-  const payload = buildRegisterSessionPayload(
-    sampleConfig,
-    { fullName: '  Andi  ', studentId: ' 09231 ', selectedClass: 'IX A' },
-    {
-      device_uid: 'STANSA-11111111-2222-4333-8444-555555555555',
-      device_type: 'mobile',
-      operating_system: 'Android 14',
-      browser: 'Chrome',
-      browser_version: '126.0',
-      screen_width: 390,
-      screen_height: 844,
-      user_agent: 'Android Chrome',
-    }
-  );
+  const toBase64Url = (obj: unknown) =>
+    Buffer.from(JSON.stringify(obj), 'utf8')
+      .toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/g, '');
 
-  assert.equal(payload.exam_code, 'stansa-reg001');
-  assert.equal(payload.student_number, '09231');
-  assert.equal(payload.name, 'Andi');
-  assert.equal(payload.class_name, 'IX A');
-  assert.equal(payload.os, 'Android 14');
-  assert.equal(
-    payload.google_form_url,
-    'https://docs.google.com/forms/d/e/1FAIpQLSeDemo/viewform'
-  );
-  assert.equal(payload.warning_limit, 2);
-  assert.equal(payload.block_limit, 3);
-  assert.equal(
-    payload.device_uid,
-    'STANSA-11111111-2222-4333-8444-555555555555'
-  );
-  // Ensure IP & IMEI are never included in frontend payload
-  assert.equal('ip_address' in payload, false);
-  assert.equal('imei' in payload, false);
+  const decodedActive = decodeExamConfig(toBase64Url(legacyPayload));
+  assert.ok(decodedActive);
+  assert.equal(decodedActive.security.ultraSensitiveMode, true);
+  assert.equal(decodedActive.security.detectExternalOverlay, true);
 
-  const active = parseRegisterSessionResponse(
-    {
-      ok: true,
-      status: 'ACTIVE',
-      resumed: false,
-      session_uuid: 'uuid-123456',
-      session_token: 'tok-abcdef123456',
-      started_at: '2026-12-01T08:00:00+07:00',
-      violation_count: 0,
-      warning_limit: 2,
-      block_limit: 5,
+  const legacyAllOff = {
+    ...legacyPayload,
+    security: {
+      fullscreen: false,
+      blockCopy: false,
+      blockPaste: false,
+      blockCut: false,
+      blockContextMenu: false,
+      blockSelection: false,
+      detectTabSwitch: false,
+      detectFullscreenExit: false,
+      timer: false,
     },
-    3
+  };
+  const decodedAllOff = decodeExamConfig(toBase64Url(legacyAllOff));
+  assert.ok(decodedAllOff);
+  assert.equal(decodedAllOff.security.ultraSensitiveMode, false);
+  assert.equal(decodedAllOff.security.detectExternalOverlay, false);
+});
+
+test('ULTRA SENSITIVE MODE — TEST 01 to TEST 10 mandatory Android keyboard & external overlay scenarios', () => {
+  const androidBaseline = {
+    width: 390,
+    height: 844,
+    outerWidth: 390,
+    outerHeight: 844,
+    screenAvailWidth: 390,
+    screenAvailHeight: 844,
+  };
+
+  // TEST 01: Student typing normal answers + focusing Google Form iframe -> ALLOW
+  const typingKey = evaluateSecurityKeydown(
+    { key: 'a', ctrlKey: false, metaKey: false, shiftKey: false },
+    DEFAULT_SECURITY_CONFIG
   );
-  assert.deepEqual(active, {
-    outcome: 'ACTIVE',
-    sessionUuid: 'uuid-123456',
-    sessionToken: 'tok-abcdef123456',
-    startedAt: '2026-12-01T08:00:00+07:00',
-    serverBacked: true,
-    resumed: false,
-    violationCount: 0,
-    warningLimit: 2,
-    blockLimit: 5,
+  assert.deepEqual(typingKey, { block: false, violationType: null });
+
+  const iframeFocusDecision = classifyFocusLossEvent({
+    trigger: 'blur',
+    documentVisible: true,
+    documentHasFocus: true,
+    isMobile: true,
+    activeElementTag: 'IFRAME',
+    isContentEditable: false,
+    keyboardOpen: false,
+    msSinceKeyboardTransition: 5000,
+    security: DEFAULT_SECURITY_CONFIG,
   });
+  assert.equal(iframeFocusDecision.action, 'ALLOW');
+  assert.equal(iframeFocusDecision.violationType, null);
 
-  const blocked = parseRegisterSessionResponse(
-    {
-      ok: false,
-      status: 'BLOCKED',
-      message: 'Akses ujian diblokir. Hubungi Pengawas.',
-      violation_count: 5,
-      block_limit: 5,
-      block_reason: 'TAB_SWITCH: Pindah tab',
-    },
-    3
+  // TEST 02: Android virtual keyboard opens (vertical viewport shrink while visible) -> ALLOW
+  const kbOpen = evaluateViewportTransition({
+    baseline: androidBaseline,
+    current: { ...androidBaseline, height: 520 },
+    documentVisible: true,
+    documentHasFocus: true,
+    isMobile: true,
+    activeElementTag: 'IFRAME',
+    isContentEditable: false,
+    wasKeyboardOpen: false,
+    ultraSensitiveMode: true,
+  });
+  assert.equal(kbOpen.action, 'ALLOW');
+  assert.equal(kbOpen.reason, 'KEYBOARD_OPEN');
+  assert.equal(kbOpen.keyboardOpen, true);
+  assert.equal(kbOpen.violationType, null);
+
+  // TEST 03: Android virtual keyboard closes (vertical viewport restores while visible) -> ALLOW
+  const kbClose = evaluateViewportTransition({
+    baseline: androidBaseline,
+    current: { ...androidBaseline, height: 844 },
+    documentVisible: true,
+    documentHasFocus: true,
+    isMobile: true,
+    activeElementTag: 'IFRAME',
+    isContentEditable: false,
+    wasKeyboardOpen: true,
+    ultraSensitiveMode: true,
+  });
+  assert.equal(kbClose.action, 'ALLOW');
+  assert.equal(kbClose.reason, 'KEYBOARD_CLOSE');
+  assert.equal(kbClose.keyboardOpen, false);
+  assert.equal(kbClose.violationType, null);
+
+  // TEST 04: Student switches tab -> VIOLATION
+  const tabSwitch = classifyFocusLossEvent({
+    trigger: 'visibility_hidden',
+    documentVisible: false,
+    documentHasFocus: false,
+    isMobile: false,
+    activeElementTag: 'BODY',
+    isContentEditable: false,
+    keyboardOpen: false,
+    msSinceKeyboardTransition: 5000,
+    security: DEFAULT_SECURITY_CONFIG,
+  });
+  assert.equal(tabSwitch.action, 'VIOLATION');
+  assert.equal(tabSwitch.violationType, 'TAB_SWITCH');
+
+  // TEST 05: Student exits fullscreen -> VIOLATION enabled & escalating warning ready
+  assert.equal(
+    isViolationTypeEnabled('FULLSCREEN_EXIT', DEFAULT_SECURITY_CONFIG),
+    true
   );
-  assert.equal(blocked.outcome, 'BLOCKED');
-  if (blocked.outcome === 'BLOCKED') {
-    assert.equal(blocked.message, 'Akses ujian diblokir. Hubungi Pengawas.');
-    assert.equal(blocked.violationCount, 5);
-    assert.equal(blocked.blockLimit, 5);
+  assert.equal(isExitViolationType('FULLSCREEN_EXIT'), true);
+
+  // TEST 06: Browser loses visibility (Android app switch / Home / Recent Apps) -> VIOLATION
+  const appSwitch = classifyFocusLossEvent({
+    trigger: 'visibility_hidden',
+    documentVisible: false,
+    documentHasFocus: false,
+    isMobile: true,
+    activeElementTag: 'IFRAME',
+    isContentEditable: false,
+    keyboardOpen: true,
+    msSinceKeyboardTransition: 100,
+    security: DEFAULT_SECURITY_CONFIG,
+  });
+  assert.equal(appSwitch.action, 'VIOLATION');
+  assert.equal(appSwitch.violationType, 'APP_SWITCH');
+
+  // TEST 07: External overlay (chat bubble / floating window) causes focus loss while page stays visible -> EXTERNAL_OVERLAY
+  const externalOverlay = classifyFocusLossEvent({
+    trigger: 'blur',
+    documentVisible: true,
+    documentHasFocus: false,
+    isMobile: true,
+    activeElementTag: 'IFRAME',
+    isContentEditable: false,
+    keyboardOpen: false,
+    msSinceKeyboardTransition: 3000,
+    security: DEFAULT_SECURITY_CONFIG,
+  });
+  assert.equal(externalOverlay.action, 'VIOLATION');
+  assert.equal(externalOverlay.violationType, 'EXTERNAL_OVERLAY');
+
+  // TEST 08: AI assistant overlay steals browser OS focus while student is inside Google Form iframe -> EXTERNAL_OVERLAY
+  const aiOverlayPoll = classifyFocusLossEvent({
+    trigger: 'focus_poll',
+    documentVisible: true,
+    documentHasFocus: false,
+    isMobile: true,
+    activeElementTag: 'IFRAME',
+    isContentEditable: false,
+    keyboardOpen: true,
+    msSinceKeyboardTransition: 1200,
+    security: DEFAULT_SECURITY_CONFIG,
+  });
+  assert.equal(aiOverlayPoll.action, 'VIOLATION');
+  assert.equal(aiOverlayPoll.violationType, 'EXTERNAL_OVERLAY');
+  assert.equal(
+    VIOLATION_LABELS.EXTERNAL_OVERLAY,
+    'OVERLAY / AKTIVITAS LUAR TERDETEKSI (EXTERNAL_OVERLAY)'
+  );
+  const overlayWarning = getEscalatingWarningContent({
+    violationCount: 1,
+    maxViolations: 3,
+    violationType: 'EXTERNAL_OVERLAY',
+  });
+  assert.equal(overlayWarning.title, 'PERINGATAN 1');
+  assert.equal(
+    overlayWarning.primaryMessage,
+    'Aktivitas di luar halaman ujian terdeteksi.'
+  );
+
+  // TEST 09: Keyboard viewport resize while document visible & input focused -> ALLOW (and horizontal split-screen -> SPLIT_SCREEN)
+  const kbInputResize = evaluateViewportTransition({
+    baseline: androidBaseline,
+    current: { ...androidBaseline, height: 500, outerHeight: 844 },
+    documentVisible: true,
+    documentHasFocus: true,
+    isMobile: true,
+    activeElementTag: 'INPUT',
+    isContentEditable: false,
+    wasKeyboardOpen: false,
+    ultraSensitiveMode: true,
+  });
+  assert.equal(kbInputResize.action, 'ALLOW');
+  assert.equal(kbInputResize.violationType, null);
+
+  const horizontalSplitScreen = evaluateViewportTransition({
+    baseline: { width: 844, height: 390, outerWidth: 844, outerHeight: 390 },
+    current: { width: 420, height: 390, outerWidth: 420, outerHeight: 390 },
+    documentVisible: true,
+    documentHasFocus: true,
+    isMobile: true,
+    activeElementTag: 'BODY',
+    isContentEditable: false,
+    wasKeyboardOpen: false,
+    ultraSensitiveMode: true,
+  });
+  assert.equal(horizontalSplitScreen.action, 'VIOLATION');
+  assert.equal(horizontalSplitScreen.violationType, 'SPLIT_SCREEN');
+
+  // Portrait <-> Landscape rotation is ALLOWED and recalibrates baseline
+  const rotation = evaluateViewportTransition({
+    baseline: androidBaseline,
+    current: { width: 844, height: 390 },
+    documentVisible: true,
+    documentHasFocus: true,
+    isMobile: true,
+    activeElementTag: 'IFRAME',
+    isContentEditable: false,
+    wasKeyboardOpen: false,
+    ultraSensitiveMode: true,
+  });
+  assert.equal(rotation.action, 'ALLOW');
+  assert.equal(rotation.reason, 'ORIENTATION_CHANGE');
+  assert.equal(rotation.shouldRecalibrateBaseline, true);
+
+  // TEST 10: blur + hidden + pagehide + fullscreen_exit in one incident -> strictly ONE VIOLATION
+  let corrState: IncidentCorrelationState = {
+    lastExitEventAtMs: 0,
+    lastViolation: { type: null, timestamp: 0 },
+  };
+  let recordedCount = 0;
+
+  const burstEvents: Array<{ type: 'EXTERNAL_OVERLAY' | 'APP_SWITCH' | 'FULLSCREEN_EXIT'; at: number }> = [
+    { type: 'EXTERNAL_OVERLAY', at: 10000 }, // window.blur
+    { type: 'APP_SWITCH', at: 10040 },       // visibilitychange (hidden)
+    { type: 'APP_SWITCH', at: 10060 },       // pagehide
+    { type: 'FULLSCREEN_EXIT', at: 10120 },  // fullscreenchange
+  ];
+
+  for (const evt of burstEvents) {
+    const res = evaluateIncidentCorrelation(corrState, evt.type, evt.at);
+    corrState = res.nextState;
+    if (res.allowRecord) recordedCount += 1;
   }
+  assert.equal(recordedCount, 1);
 
-  const expired = parseRegisterSessionResponse(
-    {
-      ok: false,
-      status: 'EXPIRED',
-      message: 'Waktu ujian untuk sesi Anda telah habis.',
-    },
-    3
+  // Separate incident after 2000ms cooldown DOES count as violation #2
+  const nextIncident = evaluateIncidentCorrelation(
+    corrState,
+    'EXTERNAL_OVERLAY',
+    12500
   );
-  assert.equal(expired.outcome, 'EXPIRED');
-
-  const err = parseRegisterSessionResponse(
-    { ok: false, message: 'Data tidak lengkap.' },
-    3
-  );
-  assert.equal(err.outcome, 'ERROR');
-
-  // Violation endpoint parsing (respects custom server block_limit & deduplication)
-  const deduped = parseViolationResponse(
-    {
-      ok: true,
-      status: 'ACTIVE',
-      blocked: false,
-      deduplicated: true,
-      violation_count: 1,
-      warning_limit: 3,
-      block_limit: 4,
-    },
-    3
-  );
-  assert.equal(deduped.outcome, 'RECORDED');
-  if (deduped.outcome === 'RECORDED') {
-    assert.equal(deduped.deduplicated, true);
-    assert.equal(deduped.blocked, false);
-    assert.equal(deduped.blockLimit, 4);
-  }
-
-  const serverBlocked = parseViolationResponse(
-    {
-      ok: true,
-      status: 'BLOCKED',
-      blocked: true,
-      deduplicated: false,
-      violation_count: 4,
-      warning_limit: 3,
-      block_limit: 4,
-      block_reason: 'TAB_SWITCH',
-      message: 'Akses ujian diblokir karena batas pelanggaran tercapai.',
-    },
-    3
-  );
-  assert.equal(serverBlocked.outcome, 'RECORDED');
-  if (serverBlocked.outcome === 'RECORDED') {
-    assert.equal(serverBlocked.status, 'BLOCKED');
-    assert.equal(serverBlocked.blocked, true);
-    assert.equal(serverBlocked.violationCount, 4);
-    assert.equal(serverBlocked.blockLimit, 4);
-  }
-
-  // Student session persistence includes sessionToken & server blockLimit
-  const studentSession = createStudentSession(
-    'stansa-reg001',
-    { fullName: 'Andi', studentId: '09231', selectedClass: 'IX A' },
-    '2026-12-01T08:00:00+07:00',
-    {
-      sessionUuid: 'uuid-123456',
-      sessionToken: 'tok-abcdef123456',
-      deviceUid: 'STANSA-11111111-2222-4333-8444-555555555555',
-      registryBacked: true,
-      blockLimit: 5,
-      warningLimit: 4,
-    }
-  );
-  const parsedSession = parseStudentSession(
-    JSON.stringify(studentSession),
-    'stansa-reg001',
-    ['IX A', 'IX B']
-  );
-  assert.deepEqual(parsedSession, studentSession);
+  assert.equal(nextIncident.allowRecord, true);
 });

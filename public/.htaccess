@@ -2,12 +2,6 @@
   RewriteEngine On
   RewriteBase /
 
-  # Block direct HTTP access to server-only PHP API core files
-  RewriteRule ^api/(config|db|bootstrap)\.php$ - [F,L]
-
-  # Do not rewrite PHP API routes to index.html
-  RewriteRule ^api/ - [L]
-
   # Do not rewrite existing files or directories (e.g. /assets, /favicon.svg)
   RewriteCond %{REQUEST_FILENAME} -f [OR]
   RewriteCond %{REQUEST_FILENAME} -d
