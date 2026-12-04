@@ -16,6 +16,7 @@ import { useExamSecurity } from '../hooks/useExamSecurity';
 import { useExamTimer } from '../hooks/useExamTimer';
 import {
   SCHOOL_INFO,
+  resolveEffectiveSecurityConfig,
   toGoogleFormEmbedUrl,
   type ExamConfig,
 } from '../utils/examConfig';
@@ -90,6 +91,10 @@ export function StudentExamStartedView({
   initialFullscreenFailed,
 }: StudentExamStartedViewProps) {
   const isMobile = useMemo(() => isMobileDevice(), []);
+  const effectiveSecurity = useMemo(
+    () => resolveEffectiveSecurityConfig(config.security),
+    [config.security]
+  );
 
   // Load persisted violation & lock state synchronously from sessionStorage
   const [violationHistory, setViolationHistory] = useState<ViolationHistory>(
@@ -159,7 +164,7 @@ export function StudentExamStartedView({
   const [fullscreenFailed, setFullscreenFailed] = useState<boolean>(
     () =>
       !isTerminated &&
-      config.security.fullscreen &&
+      effectiveSecurity.fullscreen &&
       !isDocumentFullscreen() &&
       initialFullscreenFailed
   );
@@ -178,7 +183,7 @@ export function StudentExamStartedView({
 
   const embedUrl = toGoogleFormEmbedUrl(config.googleFormUrl);
   const fullscreenSupported = isFullscreenSupported();
-  const secureModeActive = hasAnyActiveSecurity(config.security);
+  const secureModeActive = hasAnyActiveSecurity(effectiveSecurity);
 
   const handleViolation = useCallback(
     ({ type, reason }: ViolationEventInput) => {
@@ -675,11 +680,12 @@ export function StudentExamStartedView({
       data-exam-state="EXAM_STARTED"
       data-exam-status="ACTIVE"
       data-mobile-strict={isMobile ? 'true' : 'false'}
-      data-ultra-sensitive={config.security.ultraSensitiveMode ? 'true' : 'false'}
+      data-global-policy="true"
+      data-ultra-sensitive={effectiveSecurity.ultraSensitiveMode ? 'true' : 'false'}
       data-fullscreen={isFullscreen ? 'true' : 'false'}
       data-violation-count={String(violationCount)}
       className={`exam-mode fixed inset-0 z-20 flex flex-col bg-white text-slate-900 ${
-        config.security.blockSelection ? 'exam-security-wrapper' : ''
+        effectiveSecurity.blockSelection ? 'exam-security-wrapper' : ''
       }`}
     >
       {/* Minimal Sticky Top Exam Header (compact for max Google Form area on HP & Desktop) */}
@@ -751,13 +757,13 @@ export function StudentExamStartedView({
               <Lock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               {isMobile
                 ? 'MODE UJIAN KETAT'
-                : config.security.ultraSensitiveMode
+                : effectiveSecurity.ultraSensitiveMode
                   ? 'ULTRA SENSITIVE'
                   : 'SECURE MODE'}
             </span>
           )}
 
-          {config.security.timer && (
+          {effectiveSecurity.timer && (
             <span
               data-testid="exam-timer"
               data-timer-status={timer.status}
@@ -797,7 +803,7 @@ export function StudentExamStartedView({
             </button>
           )}
 
-          {config.security.fullscreen && !isFullscreen && (
+          {effectiveSecurity.fullscreen && !isFullscreen && (
             <button
               type="button"
               onClick={handleRequestFullscreen}
@@ -954,7 +960,7 @@ export function StudentExamStartedView({
       )}
 
       {/* Initial Fullscreen Failed Overlay (when fullscreen=true & browser blocked auto request) */}
-      {!activeViolationType && fullscreenFailed && config.security.fullscreen && (
+      {!activeViolationType && fullscreenFailed && effectiveSecurity.fullscreen && (
         <div
           role="dialog"
           aria-modal="true"

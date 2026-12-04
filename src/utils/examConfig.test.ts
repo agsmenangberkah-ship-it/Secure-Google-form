@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import {
   CLASSES_BY_LEVEL,
   DEFAULT_SECURITY_CONFIG,
+  GLOBAL_SECURITY_POLICY,
   buildSecureExamLink,
   createExamPayload,
   decodeExamConfig,
   encodeExamConfig,
   isStudentEntryComplete,
   isValidGoogleFormUrl,
+  resolveEffectiveSecurityConfig,
   slugifyFileName,
   toGoogleFormEmbedUrl,
   validateExamForm,
@@ -30,6 +32,7 @@ import {
   evaluateSecurityKeydown,
   evaluateViewportTransition,
   getEscalatingWarningContent,
+  getViolationMetadata,
   getViolationStorageKey,
   hasAnyActiveSecurity,
   isExitViolationType,
@@ -515,8 +518,15 @@ test('examSecurity violation history stores count, violationCount, examStatus, a
       type: 'APP_SWITCH',
       reason: 'Exam page became hidden',
       timestamp: 1730000000000,
+      source: 'browser_signal',
+      severity: 'high',
     },
-    { type: 'DEVTOOLS_ATTEMPT', timestamp: 1730000005000 },
+    {
+      type: 'DEVTOOLS_ATTEMPT',
+      timestamp: 1730000005000,
+      source: 'user_action',
+      severity: 'high',
+    },
   ]);
 
   assert.deepEqual(parseViolationHistory(JSON.stringify(h2), 'stansa-123'), h2);
@@ -777,8 +787,16 @@ test('EXIT CONTROL enforces exit button strictly on EXAM_EXPIRED and guards EXAM
   );
 });
 
-test('decodeExamConfig maintains backward compatibility with legacy encoded exam links missing Ultra Sensitive fields', () => {
-  const legacyPayload = {
+test('GLOBAL SECURITY POLICY applies latest Security Engine identically to BOTH old exam links and new exam links without regenerating links', () => {
+  const toBase64Url = (obj: unknown) =>
+    Buffer.from(JSON.stringify(obj), 'utf8')
+      .toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/g, '');
+
+  // 1. Old link missing ultraSensitiveMode & detectExternalOverlay
+  const oldLinkPayload = {
     examId: 'stansa-legacy01',
     examName: 'PTS IPA Legacy',
     level: 'VIII',
@@ -800,36 +818,94 @@ test('decodeExamConfig maintains backward compatibility with legacy encoded exam
     violationAction: 'lock',
   };
 
-  const toBase64Url = (obj: unknown) =>
-    Buffer.from(JSON.stringify(obj), 'utf8')
-      .toString('base64')
-      .replace(/\+/g, '-')
-      .replace(/\//g, '_')
-      .replace(/=+$/g, '');
+  const decodedOld = decodeExamConfig(toBase64Url(oldLinkPayload));
+  assert.ok(decodedOld);
+  // Omitted properties MUST NOT default to disabled
+  assert.equal(decodedOld.security.ultraSensitiveMode, true);
+  assert.equal(decodedOld.security.detectExternalOverlay, true);
 
-  const decodedActive = decodeExamConfig(toBase64Url(legacyPayload));
-  assert.ok(decodedActive);
-  assert.equal(decodedActive.security.ultraSensitiveMode, true);
-  assert.equal(decodedActive.security.detectExternalOverlay, true);
+  const effectiveOld = resolveEffectiveSecurityConfig(
+    decodedOld.security,
+    GLOBAL_SECURITY_POLICY
+  );
+  assert.equal(effectiveOld.fullscreen, true);
+  assert.equal(effectiveOld.detectTabSwitch, true);
+  assert.equal(effectiveOld.detectExternalOverlay, true);
+  assert.equal(effectiveOld.ultraSensitiveMode, true);
+  assert.equal(effectiveOld.detectVisibilityChange, true);
+  assert.equal(effectiveOld.detectFocusLoss, true);
+  assert.equal(effectiveOld.preventPrint, true);
+  assert.equal(effectiveOld.detectDevTools, true);
 
-  const legacyAllOff = {
-    ...legacyPayload,
+  // 2. Even older partial link with legacy alias keys (fullscreen, tabSwitch, copy, paste only)
+  const veryOldPartialPayload = {
+    examId: 'stansa-legacy02',
+    examName: 'UH Matematika Lama',
+    level: 'VII',
+    classes: ['VII A', 'VII B'],
+    googleFormUrl: 'https://docs.google.com/forms/d/e/1FAIpQLSeOldPartial/viewform',
+    durationMinutes: 45,
     security: {
-      fullscreen: false,
-      blockCopy: false,
-      blockPaste: false,
-      blockCut: false,
-      blockContextMenu: false,
-      blockSelection: false,
-      detectTabSwitch: false,
-      detectFullscreenExit: false,
-      timer: false,
+      fullscreen: true,
+      tabSwitch: true,
+      copy: true,
+      paste: true,
     },
+    maxViolations: 3,
+    violationAction: 'lock',
   };
-  const decodedAllOff = decodeExamConfig(toBase64Url(legacyAllOff));
-  assert.ok(decodedAllOff);
-  assert.equal(decodedAllOff.security.ultraSensitiveMode, false);
-  assert.equal(decodedAllOff.security.detectExternalOverlay, false);
+
+  const decodedVeryOld = decodeExamConfig(toBase64Url(veryOldPartialPayload));
+  assert.ok(decodedVeryOld);
+  assert.equal(decodedVeryOld.examId, 'stansa-legacy02');
+  assert.equal(decodedVeryOld.security.detectTabSwitch, true);
+  assert.equal(decodedVeryOld.security.detectExternalOverlay, true);
+  assert.equal(decodedVeryOld.security.ultraSensitiveMode, true);
+
+  const effectiveVeryOld = resolveEffectiveSecurityConfig(decodedVeryOld.security);
+
+  // 3. New exam link generated via Admin
+  const newResult = createExamPayload(validFormInput, 'https://secure.smpn1tjssmd.sch.id');
+  const decodedNew = decodeExamConfig(newResult.encodedConfig);
+  assert.ok(decodedNew);
+  const effectiveNew = resolveEffectiveSecurityConfig(decodedNew.security);
+
+  // Old link and New link produce IDENTICAL Effective Security Policy!
+  assert.deepEqual(effectiveOld, effectiveNew);
+  assert.deepEqual(effectiveVeryOld, effectiveNew);
+
+  // 4. Even an old link with some flags set to false inherits Global Security Policy at runtime
+  const oldPartialOff = resolveEffectiveSecurityConfig({
+    fullscreen: false,
+    blockCopy: false,
+    detectTabSwitch: false,
+    ultraSensitiveMode: false,
+    detectExternalOverlay: false,
+  });
+  assert.equal(oldPartialOff.fullscreen, true);
+  assert.equal(oldPartialOff.blockCopy, true);
+  assert.equal(oldPartialOff.detectTabSwitch, true);
+  assert.equal(oldPartialOff.ultraSensitiveMode, true);
+  assert.equal(oldPartialOff.detectExternalOverlay, true);
+
+  // 5. Security Event Log metadata for EXTERNAL_OVERLAY
+  assert.deepEqual(getViolationMetadata('EXTERNAL_OVERLAY'), {
+    source: 'browser_signal',
+    severity: 'high',
+  });
+  const hist = appendViolationRecord(
+    createEmptyViolationHistory('stansa-legacy01'),
+    'EXTERNAL_OVERLAY',
+    1730000100000,
+    { examId: 'stansa-legacy01', reason: 'External overlay focus loss' }
+  );
+  assert.deepEqual(hist.violations[0], {
+    type: 'EXTERNAL_OVERLAY',
+    reason: 'External overlay focus loss',
+    timestamp: 1730000100000,
+    source: 'browser_signal',
+    severity: 'high',
+  });
 });
 
 test('ULTRA SENSITIVE MODE — TEST 01 to TEST 10 mandatory Android keyboard & external overlay scenarios', () => {

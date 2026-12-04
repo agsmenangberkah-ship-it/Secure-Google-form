@@ -30,12 +30,26 @@ export type ViolationType =
   | 'DEVTOOLS_ATTEMPT'
   | 'PRINT_ATTEMPT';
 
+export type SecuritySignalEvent =
+  | 'TAB_SWITCH'
+  | 'WINDOW_BLUR'
+  | 'DOCUMENT_HIDDEN'
+  | 'FULLSCREEN_EXIT'
+  | 'EXTERNAL_OVERLAY'
+  | 'PAGE_HIDDEN'
+  | 'SUSPICIOUS_VIEWPORT_CHANGE';
+
+export type ViolationSource = 'browser_signal' | 'user_action';
+export type ViolationSeverity = 'low' | 'medium' | 'high';
+
 export type ExamLockStatus = 'ACTIVE' | 'LOCKED';
 
 export interface ViolationRecord {
   type: ViolationType;
   reason?: string;
   timestamp: number;
+  source?: ViolationSource;
+  severity?: ViolationSeverity;
 }
 
 export interface ViolationHistory {
@@ -126,6 +140,64 @@ export const VIOLATION_LABELS: Record<ViolationType, string> = {
 };
 
 const VIOLATION_STORAGE_PREFIX = 'stansa_secure_violation_';
+
+export function isSecurityDebugEnabled(): boolean {
+  if (typeof window === 'undefined') return false;
+  const globalFlag = (
+    window as unknown as { __STANSA_SECURITY_DEBUG__?: boolean }
+  ).__STANSA_SECURITY_DEBUG__;
+  if (typeof globalFlag === 'boolean') {
+    return globalFlag;
+  }
+  try {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('stansaDebug') === '1') {
+      return true;
+    }
+  } catch {
+    // Ignore restricted URL contexts
+  }
+  // Safe dev-only check (silent in production builds)
+  const metaEnv = (
+    import.meta as unknown as { env?: { DEV?: boolean } }
+  )?.env;
+  return Boolean(metaEnv?.DEV);
+}
+
+export function logSecurityDebug(message: string, details?: unknown): void {
+  if (!isSecurityDebugEnabled()) return;
+  if (typeof details !== 'undefined') {
+    console.debug(`[STANSA SECURITY] ${message}`, details);
+  } else {
+    console.debug(`[STANSA SECURITY] ${message}`);
+  }
+}
+
+export function getViolationMetadata(type: ViolationType): {
+  source: ViolationSource;
+  severity: ViolationSeverity;
+} {
+  switch (type) {
+    case 'EXTERNAL_OVERLAY':
+    case 'SPLIT_SCREEN':
+    case 'APP_SWITCH':
+    case 'TAB_SWITCH':
+    case 'FULLSCREEN_EXIT':
+      return { source: 'browser_signal', severity: 'high' };
+    case 'WINDOW_BLUR':
+      return { source: 'browser_signal', severity: 'medium' };
+    case 'DEVTOOLS_ATTEMPT':
+      return { source: 'user_action', severity: 'high' };
+    case 'COPY':
+    case 'PASTE':
+    case 'CUT':
+    case 'PRINT_ATTEMPT':
+    case 'CONTEXT_MENU':
+    case 'TEXT_SELECTION':
+    default:
+      return { source: 'user_action', severity: 'medium' };
+  }
+}
 
 export function getViolationStorageKey(examId: string): string {
   return `${VIOLATION_STORAGE_PREFIX}${examId}`;
@@ -849,11 +921,18 @@ export function appendViolationRecord(
     examId?: string;
     reason?: string;
     lockExam?: boolean;
+    source?: ViolationSource;
+    severity?: ViolationSeverity;
   }
 ): ViolationHistory {
-  const nextRecord: ViolationRecord = options?.reason
-    ? { type, reason: options.reason, timestamp }
-    : { type, timestamp };
+  const defaultMeta = getViolationMetadata(type);
+  const nextRecord: ViolationRecord = {
+    type,
+    ...(options?.reason ? { reason: options.reason } : {}),
+    timestamp,
+    source: options?.source ?? defaultMeta.source,
+    severity: options?.severity ?? defaultMeta.severity,
+  };
   const nextViolations = [...history.violations, nextRecord];
   const nextCount = nextViolations.length;
   const nextStatus: ExamLockStatus =
@@ -908,18 +987,26 @@ export function parseViolationHistory(
           VALID_VIOLATION_TYPES.includes(entry.type as ViolationType) &&
           timestamp !== null
         ) {
-          validRecords.push(
-            typeof entry.reason === 'string' && entry.reason.trim().length > 0
-              ? {
-                  type: entry.type as ViolationType,
-                  reason: entry.reason,
-                  timestamp,
-                }
-              : {
-                  type: entry.type as ViolationType,
-                  timestamp,
-                }
-          );
+          const validSource =
+            entry.source === 'browser_signal' || entry.source === 'user_action'
+              ? entry.source
+              : undefined;
+          const validSeverity =
+            entry.severity === 'low' ||
+            entry.severity === 'medium' ||
+            entry.severity === 'high'
+              ? entry.severity
+              : undefined;
+
+          validRecords.push({
+            type: entry.type as ViolationType,
+            ...(typeof entry.reason === 'string' && entry.reason.trim().length > 0
+              ? { reason: entry.reason }
+              : {}),
+            timestamp,
+            ...(validSource ? { source: validSource } : {}),
+            ...(validSeverity ? { severity: validSeverity } : {}),
+          });
         }
       }
     }

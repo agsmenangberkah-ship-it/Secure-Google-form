@@ -1,5 +1,9 @@
 import { useEffect, useRef } from 'react';
-import type { ExamConfig } from '../utils/examConfig';
+import {
+  GLOBAL_SECURITY_POLICY,
+  resolveEffectiveSecurityConfig,
+  type ExamConfig,
+} from '../utils/examConfig';
 import { isDocumentFullscreen, saveTabSwitchEvent } from '../utils/examMode';
 import {
   EXIT_EVENT_COOLDOWN_MS,
@@ -11,6 +15,7 @@ import {
   evaluateViewportTransition,
   hasAnyActiveSecurity,
   isViolationTypeEnabled,
+  logSecurityDebug,
   type IncidentCorrelationState,
   type ViolationEventInput,
   type ViolationType,
@@ -127,27 +132,41 @@ export function useExamSecurity({
     // Security only runs after YA, MULAI UJIAN and stops once exam is LOCKED
     if (!isExamStarted || isLocked) return;
 
-    const activeSecurityConfig = {
-      fullscreen,
-      blockCopy,
-      blockPaste,
-      blockCut,
-      blockContextMenu,
-      blockSelection,
-      detectTabSwitch,
-      detectFullscreenExit,
-      timer,
-      ultraSensitiveMode,
-      detectExternalOverlay,
-    };
+    // Always merge exam link config with current Global Security Policy at runtime
+    // so BOTH legacy/old exam links and new exam links run the latest Security Engine.
+    const activeSecurityConfig = resolveEffectiveSecurityConfig(
+      {
+        fullscreen,
+        blockCopy,
+        blockPaste,
+        blockCut,
+        blockContextMenu,
+        blockSelection,
+        detectTabSwitch,
+        detectFullscreenExit,
+        timer,
+        ultraSensitiveMode,
+        detectExternalOverlay,
+      },
+      GLOBAL_SECURITY_POLICY
+    );
 
     const anySecurityActive = hasAnyActiveSecurity(activeSecurityConfig);
     const focusMonitorEnabled = Boolean(
-      detectTabSwitch || detectExternalOverlay || ultraSensitiveMode
+      activeSecurityConfig.detectTabSwitch ||
+        activeSecurityConfig.detectVisibilityChange ||
+        activeSecurityConfig.detectFocusLoss ||
+        activeSecurityConfig.detectExternalOverlay ||
+        activeSecurityConfig.ultraSensitiveMode
     );
     const overlayMonitorEnabled = Boolean(
-      detectExternalOverlay || ultraSensitiveMode
+      activeSecurityConfig.detectExternalOverlay ||
+        activeSecurityConfig.ultraSensitiveMode
     );
+
+    logSecurityDebug('Security Engine: ACTIVE');
+    logSecurityDebug('Global Policy: ACTIVE');
+    logSecurityDebug('Effective Config Loaded:', activeSecurityConfig);
 
     wasFullscreenRef.current = isDocumentFullscreen();
     baselineViewportRef.current = readCurrentViewportDimensions();
@@ -190,36 +209,39 @@ export function useExamSecurity({
       );
 
       if (!correlation.allowRecord) {
+        logSecurityDebug(`Duplicate suppressed for incident: ${type}`);
         return;
       }
 
       correlationRef.current = correlation.nextState;
+      logSecurityDebug(`Incident: ${type}`);
+      logSecurityDebug('Violation registered: YES', { type, reason });
       onViolationRef.current({ type, reason });
     };
 
     const handleCopy = (event: ClipboardEvent) => {
-      if (!isExamStarted || !blockCopy) return;
+      if (!isExamStarted || !activeSecurityConfig.blockCopy) return;
       event.preventDefault();
       event.stopPropagation();
       registerViolation({ type: 'COPY', reason: 'Copy action blocked' });
     };
 
     const handlePaste = (event: ClipboardEvent) => {
-      if (!isExamStarted || !blockPaste) return;
+      if (!isExamStarted || !activeSecurityConfig.blockPaste) return;
       event.preventDefault();
       event.stopPropagation();
       registerViolation({ type: 'PASTE', reason: 'Paste action blocked' });
     };
 
     const handleCut = (event: ClipboardEvent) => {
-      if (!isExamStarted || !blockCut) return;
+      if (!isExamStarted || !activeSecurityConfig.blockCut) return;
       event.preventDefault();
       event.stopPropagation();
       registerViolation({ type: 'CUT', reason: 'Cut action blocked' });
     };
 
     const handleContextMenu = (event: MouseEvent) => {
-      if (!isExamStarted || !blockContextMenu) return;
+      if (!isExamStarted || !activeSecurityConfig.blockContextMenu) return;
       event.preventDefault();
       event.stopPropagation();
       registerViolation({
@@ -229,7 +251,7 @@ export function useExamSecurity({
     };
 
     const handleSelectStart = (event: Event) => {
-      if (!isExamStarted || !blockSelection) return;
+      if (!isExamStarted || !activeSecurityConfig.blockSelection) return;
       const target = event.target as HTMLElement | null;
       if (
         target &&
@@ -282,7 +304,7 @@ export function useExamSecurity({
         activeElementTag: activeMeta.tagName,
         isContentEditable: activeMeta.isContentEditable,
         wasKeyboardOpen: keyboardOpenRef.current,
-        ultraSensitiveMode,
+        ultraSensitiveMode: activeSecurityConfig.ultraSensitiveMode,
       });
 
       keyboardOpenRef.current = decision.keyboardOpen;
@@ -292,6 +314,7 @@ export function useExamSecurity({
         decision.reason === 'KEYBOARD_CLOSE'
       ) {
         lastKeyboardTransitionAtRef.current = Date.now();
+        logSecurityDebug(`Keyboard detected: ALLOWED (${decision.reason})`);
       }
 
       if (decision.shouldRecalibrateBaseline) {
@@ -299,6 +322,7 @@ export function useExamSecurity({
       }
 
       if (decision.action === 'VIOLATION' && decision.violationType) {
+        logSecurityDebug('Event: SUSPICIOUS_VIEWPORT_CHANGE', current);
         registerViolation({
           type: decision.violationType,
           reason: 'Split-screen or multi-window resize indication detected',
@@ -318,6 +342,7 @@ export function useExamSecurity({
       if (!isExamStarted || !focusMonitorEnabled) return;
 
       if (document.visibilityState === 'hidden') {
+        logSecurityDebug('Event: DOCUMENT_HIDDEN');
         clearPendingBlur();
         hadWindowFocusRef.current = false;
         const activeMeta = getActiveElementMeta();
@@ -360,6 +385,7 @@ export function useExamSecurity({
     // Priority 2: pagehide / pageshow (mobile BFCache & browser background transitions)
     const handlePageHide = () => {
       if (!isExamStarted || !focusMonitorEnabled) return;
+      logSecurityDebug('Event: PAGE_HIDDEN');
       clearPendingBlur();
       hadWindowFocusRef.current = false;
       const activeMeta = getActiveElementMeta();
@@ -408,6 +434,7 @@ export function useExamSecurity({
     const handleWindowBlur = () => {
       if (!isExamStarted || !focusMonitorEnabled) return;
       if (document.visibilityState === 'hidden') return;
+      logSecurityDebug('Event: WINDOW_BLUR');
 
       clearPendingBlur();
       pendingBlurTimer = window.setTimeout(() => {
@@ -431,7 +458,9 @@ export function useExamSecurity({
           security: activeSecurityConfig,
         });
 
-        if (decision.action === 'VIOLATION' && decision.violationType) {
+        if (decision.action === 'ALLOW') {
+          logSecurityDebug(`Window blur allowed: ${decision.reason}`);
+        } else if (decision.violationType) {
           hadWindowFocusRef.current = false;
           leftPageRef.current = true;
           pendingReturnTypeRef.current = decision.violationType;
@@ -501,7 +530,11 @@ export function useExamSecurity({
         }, 200);
       } else if (wasFullscreenRef.current) {
         wasFullscreenRef.current = false;
-        if (fullscreen && detectFullscreenExit) {
+        logSecurityDebug('Event: FULLSCREEN_EXIT');
+        if (
+          activeSecurityConfig.fullscreen &&
+          activeSecurityConfig.detectFullscreenExit
+        ) {
           registerViolation({
             type: 'FULLSCREEN_EXIT',
             reason: 'Fullscreen mode exited',
@@ -510,20 +543,20 @@ export function useExamSecurity({
       }
     };
 
-    // Attach listeners once
-    if (blockCopy) {
+    // Attach listeners once (strictly using merged Global Security Policy config)
+    if (activeSecurityConfig.blockCopy) {
       document.addEventListener('copy', handleCopy, true);
     }
-    if (blockPaste) {
+    if (activeSecurityConfig.blockPaste) {
       document.addEventListener('paste', handlePaste, true);
     }
-    if (blockCut) {
+    if (activeSecurityConfig.blockCut) {
       document.addEventListener('cut', handleCut, true);
     }
-    if (blockContextMenu) {
+    if (activeSecurityConfig.blockContextMenu) {
       document.addEventListener('contextmenu', handleContextMenu, true);
     }
-    if (blockSelection) {
+    if (activeSecurityConfig.blockSelection) {
       document.addEventListener('selectstart', handleSelectStart, true);
     }
     if (anySecurityActive) {
@@ -588,7 +621,7 @@ export function useExamSecurity({
         }
       }, FOCUS_POLL_INTERVAL_MS);
     }
-    if (fullscreen) {
+    if (activeSecurityConfig.fullscreen) {
       document.addEventListener('fullscreenchange', handleFullscreenChange);
       document.addEventListener(
         'webkitfullscreenchange',
@@ -602,19 +635,19 @@ export function useExamSecurity({
         window.clearInterval(focusPollInterval);
         focusPollInterval = null;
       }
-      if (blockCopy) {
+      if (activeSecurityConfig.blockCopy) {
         document.removeEventListener('copy', handleCopy, true);
       }
-      if (blockPaste) {
+      if (activeSecurityConfig.blockPaste) {
         document.removeEventListener('paste', handlePaste, true);
       }
-      if (blockCut) {
+      if (activeSecurityConfig.blockCut) {
         document.removeEventListener('cut', handleCut, true);
       }
-      if (blockContextMenu) {
+      if (activeSecurityConfig.blockContextMenu) {
         document.removeEventListener('contextmenu', handleContextMenu, true);
       }
-      if (blockSelection) {
+      if (activeSecurityConfig.blockSelection) {
         document.removeEventListener('selectstart', handleSelectStart, true);
       }
       if (anySecurityActive) {
@@ -640,7 +673,7 @@ export function useExamSecurity({
           handleViewportChange
         );
       }
-      if (fullscreen) {
+      if (activeSecurityConfig.fullscreen) {
         document.removeEventListener('fullscreenchange', handleFullscreenChange);
         document.removeEventListener(
           'webkitfullscreenchange',

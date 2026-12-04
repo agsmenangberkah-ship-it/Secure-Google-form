@@ -16,6 +16,15 @@ export interface SecurityConfig {
   detectExternalOverlay: boolean;
 }
 
+export interface GlobalSecurityPolicy extends SecurityConfig {
+  detectVisibilityChange: boolean;
+  detectFocusLoss: boolean;
+  preventPrint: boolean;
+  detectDevTools: boolean;
+}
+
+export type EffectiveSecurityConfig = GlobalSecurityPolicy;
+
 export interface ExamConfig {
   examId: string;
   examName: string;
@@ -116,6 +125,73 @@ export const DEFAULT_SECURITY_CONFIG: SecurityConfig = {
   ultraSensitiveMode: true,
   detectExternalOverlay: true,
 };
+
+/**
+ * Global runtime security baseline applied to ALL exam sessions
+ * (both legacy/old exam links and newly generated exam links)
+ * so existing distributed links automatically inherit the latest
+ * Security Engine protections without regenerating URLs or tokens.
+ */
+export const GLOBAL_SECURITY_POLICY: Readonly<GlobalSecurityPolicy> = {
+  fullscreen: true,
+  blockCopy: true,
+  blockPaste: true,
+  blockCut: true,
+  blockContextMenu: true,
+  blockSelection: true,
+  detectTabSwitch: true,
+  detectFullscreenExit: true,
+  timer: true,
+  ultraSensitiveMode: true,
+  detectExternalOverlay: true,
+  detectVisibilityChange: true,
+  detectFocusLoss: true,
+  preventPrint: true,
+  detectDevTools: true,
+};
+
+/**
+ * Merges a decoded exam link's security configuration with the current
+ * Global Security Policy at runtime:
+ *   EXISTING EXAM CONFIG + CURRENT GLOBAL SECURITY POLICY = EFFECTIVE SECURITY CONFIG
+ */
+export function resolveEffectiveSecurityConfig(
+  examSecurity?: Partial<SecurityConfig> | null,
+  globalPolicy: Readonly<GlobalSecurityPolicy> = GLOBAL_SECURITY_POLICY
+): EffectiveSecurityConfig {
+  return {
+    fullscreen: Boolean(examSecurity?.fullscreen || globalPolicy.fullscreen),
+    blockCopy: Boolean(examSecurity?.blockCopy || globalPolicy.blockCopy),
+    blockPaste: Boolean(examSecurity?.blockPaste || globalPolicy.blockPaste),
+    blockCut: Boolean(examSecurity?.blockCut || globalPolicy.blockCut),
+    blockContextMenu: Boolean(
+      examSecurity?.blockContextMenu || globalPolicy.blockContextMenu
+    ),
+    blockSelection: Boolean(
+      examSecurity?.blockSelection || globalPolicy.blockSelection
+    ),
+    detectTabSwitch: Boolean(
+      examSecurity?.detectTabSwitch || globalPolicy.detectTabSwitch
+    ),
+    detectFullscreenExit: Boolean(
+      examSecurity?.detectFullscreenExit || globalPolicy.detectFullscreenExit
+    ),
+    timer:
+      typeof examSecurity?.timer === 'boolean'
+        ? examSecurity.timer
+        : globalPolicy.timer,
+    ultraSensitiveMode: Boolean(
+      examSecurity?.ultraSensitiveMode || globalPolicy.ultraSensitiveMode
+    ),
+    detectExternalOverlay: Boolean(
+      examSecurity?.detectExternalOverlay || globalPolicy.detectExternalOverlay
+    ),
+    detectVisibilityChange: globalPolicy.detectVisibilityChange,
+    detectFocusLoss: globalPolicy.detectFocusLoss,
+    preventPrint: globalPolicy.preventPrint,
+    detectDevTools: globalPolicy.detectDevTools,
+  };
+}
 
 export interface SecurityOptionMeta {
   key: keyof SecurityConfig;
@@ -321,26 +397,44 @@ export function decodeExamConfig(encoded: string): ExamConfig | null {
       return null;
     }
 
-    const detectTabSwitch = Boolean(security.detectTabSwitch);
+    const readBooleanWithAlias = (
+      source: Record<string, unknown>,
+      primaryKey: string,
+      aliasKey?: string,
+      fallback: boolean = false
+    ): boolean => {
+      if (primaryKey in source && source[primaryKey] !== undefined) {
+        return Boolean(source[primaryKey]);
+      }
+      if (aliasKey && aliasKey in source && source[aliasKey] !== undefined) {
+        return Boolean(source[aliasKey]);
+      }
+      return fallback;
+    };
+
     const parsedSecurity: SecurityConfig = {
-      fullscreen: Boolean(security.fullscreen),
-      blockCopy: Boolean(security.blockCopy),
-      blockPaste: Boolean(security.blockPaste),
-      blockCut: Boolean(security.blockCut),
-      blockContextMenu: Boolean(security.blockContextMenu),
-      blockSelection: Boolean(security.blockSelection),
-      detectTabSwitch,
-      detectFullscreenExit: Boolean(security.detectFullscreenExit),
-      timer: Boolean(security.timer),
-      // Backward compatibility for legacy Secure Exam Links generated before Ultra Sensitive patch
-      ultraSensitiveMode:
-        'ultraSensitiveMode' in security
-          ? Boolean(security.ultraSensitiveMode)
-          : detectTabSwitch,
-      detectExternalOverlay:
-        'detectExternalOverlay' in security
-          ? Boolean(security.detectExternalOverlay)
-          : detectTabSwitch,
+      fullscreen: readBooleanWithAlias(security, 'fullscreen', undefined, GLOBAL_SECURITY_POLICY.fullscreen),
+      blockCopy: readBooleanWithAlias(security, 'blockCopy', 'copy', GLOBAL_SECURITY_POLICY.blockCopy),
+      blockPaste: readBooleanWithAlias(security, 'blockPaste', 'paste', GLOBAL_SECURITY_POLICY.blockPaste),
+      blockCut: readBooleanWithAlias(security, 'blockCut', 'cut', GLOBAL_SECURITY_POLICY.blockCut),
+      blockContextMenu: readBooleanWithAlias(security, 'blockContextMenu', 'contextMenu', GLOBAL_SECURITY_POLICY.blockContextMenu),
+      blockSelection: readBooleanWithAlias(security, 'blockSelection', 'selection', GLOBAL_SECURITY_POLICY.blockSelection),
+      detectTabSwitch: readBooleanWithAlias(security, 'detectTabSwitch', 'tabSwitch', GLOBAL_SECURITY_POLICY.detectTabSwitch),
+      detectFullscreenExit: readBooleanWithAlias(security, 'detectFullscreenExit', 'fullscreenExit', GLOBAL_SECURITY_POLICY.detectFullscreenExit),
+      timer: readBooleanWithAlias(security, 'timer', undefined, GLOBAL_SECURITY_POLICY.timer),
+      // Backward compatibility: omitted flags in legacy exam links inherit Global Security Policy (never treated as disabled)
+      ultraSensitiveMode: readBooleanWithAlias(
+        security,
+        'ultraSensitiveMode',
+        undefined,
+        GLOBAL_SECURITY_POLICY.ultraSensitiveMode
+      ),
+      detectExternalOverlay: readBooleanWithAlias(
+        security,
+        'detectExternalOverlay',
+        'externalOverlay',
+        GLOBAL_SECURITY_POLICY.detectExternalOverlay
+      ),
     };
 
     return {

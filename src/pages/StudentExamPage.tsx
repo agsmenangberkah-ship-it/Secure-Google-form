@@ -13,6 +13,7 @@ import {
   SCHOOL_INFO,
   decodeExamConfig,
   isStudentEntryComplete,
+  resolveEffectiveSecurityConfig,
   validateStudentEntry,
   type ExamConfig,
   type StudentEntryErrors,
@@ -167,8 +168,9 @@ export function StudentExamPage({ encodedConfig }: StudentExamPageProps) {
     // Always initialize timestamp-based exam timer immediately on YA, MULAI UJIAN
     initializeOrLoadExamTimer(config.examId, config.durationMinutes, Date.now());
 
-    // Trigger Fullscreen API directly inside the user click gesture when enabled
-    if (config.security.fullscreen) {
+    // Trigger Fullscreen API directly inside the user click gesture using effective Global Security Policy
+    const effectiveSecurity = resolveEffectiveSecurityConfig(config.security);
+    if (effectiveSecurity.fullscreen) {
       const enteredFullscreen = await requestAppFullscreen();
       setInitialFullscreenFailed(!enteredFullscreen);
     } else {
