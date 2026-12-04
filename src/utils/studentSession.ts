@@ -6,6 +6,12 @@ export interface StudentExamSession {
   studentId: string;
   studentClass: string;
   startedAt: string;
+  sessionUuid?: string;
+  sessionToken?: string;
+  deviceUid?: string;
+  registryBacked?: boolean;
+  blockLimit?: number;
+  warningLimit?: number;
 }
 
 const SESSION_KEY_PREFIX = 'stansa_exam_session_';
@@ -17,15 +23,52 @@ export function getStudentSessionStorageKey(examId: string): string {
 export function createStudentSession(
   examId: string,
   input: StudentEntryInput,
-  startedAt: string = new Date().toISOString()
+  startedAt: string = new Date().toISOString(),
+  registryMeta?: {
+    sessionUuid?: string;
+    sessionToken?: string;
+    deviceUid?: string;
+    registryBacked?: boolean;
+    blockLimit?: number;
+    warningLimit?: number;
+  }
 ): StudentExamSession {
-  return {
+  const session: StudentExamSession = {
     examId,
     studentName: input.fullName.trim(),
     studentId: input.studentId.trim(),
     studentClass: input.selectedClass,
     startedAt,
   };
+
+  if (registryMeta?.sessionUuid && registryMeta.sessionUuid.trim().length > 0) {
+    session.sessionUuid = registryMeta.sessionUuid.trim();
+  }
+  if (registryMeta?.sessionToken && registryMeta.sessionToken.trim().length > 0) {
+    session.sessionToken = registryMeta.sessionToken.trim();
+  }
+  if (registryMeta?.deviceUid && registryMeta.deviceUid.trim().length > 0) {
+    session.deviceUid = registryMeta.deviceUid.trim();
+  }
+  if (typeof registryMeta?.registryBacked === 'boolean') {
+    session.registryBacked = registryMeta.registryBacked;
+  }
+  if (
+    typeof registryMeta?.blockLimit === 'number' &&
+    Number.isFinite(registryMeta.blockLimit) &&
+    registryMeta.blockLimit >= 1
+  ) {
+    session.blockLimit = Math.round(registryMeta.blockLimit);
+  }
+  if (
+    typeof registryMeta?.warningLimit === 'number' &&
+    Number.isFinite(registryMeta.warningLimit) &&
+    registryMeta.warningLimit >= 1
+  ) {
+    session.warningLimit = Math.round(registryMeta.warningLimit);
+  }
+
+  return session;
 }
 
 export function parseStudentSession(
@@ -42,7 +85,19 @@ export function parseStudentSession(
     }
 
     const record = parsed as Record<string, unknown>;
-    const { examId, studentName, studentId, studentClass, startedAt } = record;
+    const {
+      examId,
+      studentName,
+      studentId,
+      studentClass,
+      startedAt,
+      sessionUuid,
+      sessionToken,
+      deviceUid,
+      registryBacked,
+      blockLimit,
+      warningLimit,
+    } = record;
 
     if (
       typeof examId !== 'string' ||
@@ -59,13 +114,38 @@ export function parseStudentSession(
       return null;
     }
 
-    return {
+    const session: StudentExamSession = {
       examId,
       studentName: studentName.trim(),
       studentId: studentId.trim(),
       studentClass,
       startedAt,
     };
+
+    if (typeof sessionUuid === 'string' && sessionUuid.trim().length > 0) {
+      session.sessionUuid = sessionUuid.trim();
+    }
+    if (typeof sessionToken === 'string' && sessionToken.trim().length > 0) {
+      session.sessionToken = sessionToken.trim();
+    }
+    if (typeof deviceUid === 'string' && deviceUid.trim().length > 0) {
+      session.deviceUid = deviceUid.trim();
+    }
+    if (typeof registryBacked === 'boolean') {
+      session.registryBacked = registryBacked;
+    }
+    if (typeof blockLimit === 'number' && Number.isFinite(blockLimit) && blockLimit >= 1) {
+      session.blockLimit = Math.round(blockLimit);
+    }
+    if (
+      typeof warningLimit === 'number' &&
+      Number.isFinite(warningLimit) &&
+      warningLimit >= 1
+    ) {
+      session.warningLimit = Math.round(warningLimit);
+    }
+
+    return session;
   } catch {
     return null;
   }
@@ -98,5 +178,16 @@ export function loadStudentSession(
     return parseStudentSession(raw, examId, allowedClasses);
   } catch {
     return null;
+  }
+}
+
+export function clearStudentSession(examId: string): void {
+  if (typeof window === 'undefined' || !window.sessionStorage) {
+    return;
+  }
+  try {
+    window.sessionStorage.removeItem(getStudentSessionStorageKey(examId));
+  } catch {
+    // Ignore storage removal errors
   }
 }

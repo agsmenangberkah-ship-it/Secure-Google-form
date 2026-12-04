@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { ShieldCheck } from 'lucide-react';
+import { Loader2, ShieldCheck } from 'lucide-react';
 import type { ExamConfig } from '../utils/examConfig';
 
 interface StudentConfirmModalProps {
@@ -8,6 +8,8 @@ interface StudentConfirmModalProps {
   studentName: string;
   studentId: string;
   studentClass: string;
+  isSubmitting?: boolean;
+  errorMessage?: string | null;
   onCancel: () => void;
   onConfirm: () => void;
 }
@@ -18,11 +20,13 @@ export function StudentConfirmModal({
   studentName,
   studentId,
   studentClass,
+  isSubmitting = false,
+  errorMessage = null,
   onCancel,
   onConfirm,
 }: StudentConfirmModalProps) {
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || isSubmitting) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         onCancel();
@@ -30,7 +34,7 @@ export function StudentConfirmModal({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onCancel]);
+  }, [isOpen, isSubmitting, onCancel]);
 
   if (!isOpen) return null;
 
@@ -91,20 +95,34 @@ export function StudentConfirmModal({
           </div>
         </dl>
 
+        {errorMessage && (
+          <div
+            role="alert"
+            className="mt-4 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-semibold text-red-700"
+          >
+            {errorMessage}
+          </div>
+        )}
+
         <div className="mt-6 flex flex-col-reverse gap-2.5 sm:flex-row">
           <button
             type="button"
+            disabled={isSubmitting}
             onClick={onCancel}
-            className="inline-flex min-h-[46px] flex-1 items-center justify-center rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-bold text-slate-700 transition-colors hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 whitespace-nowrap"
+            className="inline-flex min-h-[46px] flex-1 items-center justify-center rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-bold text-slate-700 transition-colors hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 disabled:cursor-not-allowed disabled:opacity-60 whitespace-nowrap"
           >
             BATAL
           </button>
           <button
             type="button"
+            disabled={isSubmitting}
             onClick={onConfirm}
-            className="inline-flex min-h-[46px] flex-1 items-center justify-center rounded-xl bg-blue-700 px-4 py-2.5 text-sm font-extrabold text-white transition-colors hover:bg-blue-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-500 whitespace-nowrap"
+            className="inline-flex min-h-[46px] flex-1 items-center justify-center gap-2 rounded-xl bg-blue-700 px-4 py-2.5 text-sm font-extrabold text-white transition-colors hover:bg-blue-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-500 disabled:cursor-not-allowed disabled:opacity-75 whitespace-nowrap"
           >
-            YA, MULAI UJIAN
+            {isSubmitting && (
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+            )}
+            {isSubmitting ? 'MEMPROSES...' : 'YA, MULAI UJIAN'}
           </button>
         </div>
       </div>

@@ -362,3 +362,20 @@ export function isPersistedExamExpired(
     nowMs >= record.endAt
   );
 }
+
+export function clearExamTimerState(examId: string): void {
+  if (typeof window === 'undefined' || !window.sessionStorage) {
+    return;
+  }
+  try {
+    const keys = getTimerStorageKeys(examId);
+    window.sessionStorage.removeItem(keys.startedAt);
+    window.sessionStorage.removeItem(keys.endAt);
+    window.sessionStorage.removeItem(keys.status);
+    window.sessionStorage.removeItem(keys.warning15);
+    window.sessionStorage.removeItem(keys.warning5);
+    window.sessionStorage.removeItem(keys.warning1);
+  } catch {
+    // Ignore storage removal errors
+  }
+}

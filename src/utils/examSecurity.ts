@@ -511,3 +511,14 @@ export function saveViolationHistory(
     return false;
   }
 }
+
+export function clearViolationHistory(examId: string): void {
+  if (typeof window === 'undefined' || !window.sessionStorage) {
+    return;
+  }
+  try {
+    window.sessionStorage.removeItem(getViolationStorageKey(examId));
+  } catch {
+    // Ignore storage removal errors
+  }
+}

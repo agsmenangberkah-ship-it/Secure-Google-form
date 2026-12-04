@@ -1,5 +1,6 @@
 import { useRef, useState, type FormEvent } from 'react';
 import { AlertCircle, Clock, FileText, Link2, Lock, QrCode } from 'lucide-react';
+import { AdminSessionRegistryPanel } from '../components/AdminSessionRegistryPanel';
 import { ExamResultCard } from '../components/ExamResultCard';
 import { Header } from '../components/Header';
 import { PrintQrSheet } from '../components/PrintQrSheet';
@@ -516,6 +517,9 @@ export function AdminPage({ onNavigate }: AdminPageProps) {
             )}
           </div>
         </div>
+
+        {/* Server-Side Session Registry Monitoring & Unblock Panel */}
+        <AdminSessionRegistryPanel />
       </main>
 
       {/* Dedicated Print Layout for QR Code */}
