@@ -61,7 +61,7 @@ export const SCHOOL_INFO = {
   schoolName: 'SMPN 1 TANJUNGSARI',
   schoolNameTitle: 'SMPN 1 Tanjungsari',
   location: 'Sumedang',
-  appName: 'STANSA SECURE FORM',
+  appName: 'STANSA-BRO',
   subtitle: 'Secure Examination Gateway',
   logoUrl:
     'https://www.smpn1tjssmd.sch.id/media_library/images/dae70b66b531790d5f6bf03365c0d2e7.png',
