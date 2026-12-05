@@ -19,6 +19,11 @@ import {
   type ExamFormInput,
 } from './examConfig';
 import {
+  WELCOME_COUNTDOWN_SECONDS,
+  getNextCountdownValue,
+  verifyAdminCredentials,
+} from './adminAuth';
+import {
   createTabSwitchRecord,
   parseTabSwitchRecord,
   resolveActiveExamOverlay,
@@ -205,7 +210,7 @@ test('validateStudentEntry & isStudentEntryComplete enforce Nama, NIS/NISN, Kela
     { fullName: 'Andri Ganda Saputra', studentId: '123456789', selectedClass: 'IX D' },
     allowedClasses
   );
-  assert.equal(outsideClassErrors.selectedClass, 'Silakan pilih kelas.');
+  assert.equal(outsideClassErrors.selectedClass, 'Kelas wajib diisi.');
   assert.equal(
     isStudentEntryComplete(
       { fullName: 'Andri Ganda Saputra', studentId: '123456789', selectedClass: 'IX D' },
@@ -235,9 +240,9 @@ test('validateStudentEntry & isStudentEntryComplete enforce Nama, NIS/NISN, Kela
     { fullName: '  ', studentId: '  ', selectedClass: '' },
     allowedClasses
   );
-  assert.equal(missingErrors.fullName, 'Nama lengkap wajib diisi.');
-  assert.equal(missingErrors.studentId, 'NIS/NISN wajib diisi.');
-  assert.equal(missingErrors.selectedClass, 'Silakan pilih kelas.');
+  assert.equal(missingErrors.fullName, 'Nama Lengkap wajib diisi.');
+  assert.equal(missingErrors.studentId, 'NIS/NISN/NO-PESERTA wajib diisi.');
+  assert.equal(missingErrors.selectedClass, 'Kelas wajib diisi.');
 });
 
 test('toGoogleFormEmbedUrl appends embedded=true for Google Form viewform links', () => {
@@ -1127,4 +1132,22 @@ test('ULTRA SENSITIVE MODE — TEST 01 to TEST 10 mandatory Android keyboard & e
     12500
   );
   assert.equal(nextIncident.allowRecord, true);
+});
+
+test('WELCOME 5-second countdown sequence and Admin Login credentials (stansa / stansajuara)', () => {
+  assert.equal(WELCOME_COUNTDOWN_SECONDS, 5);
+  const seq: number[] = [];
+  let current = WELCOME_COUNTDOWN_SECONDS;
+  while (current > 0) {
+    seq.push(current);
+    current = getNextCountdownValue(current);
+  }
+  assert.deepEqual(seq, [5, 4, 3, 2, 1]);
+  assert.equal(getNextCountdownValue(0), 0);
+
+  assert.equal(verifyAdminCredentials('stansa', 'stansajuara'), true);
+  assert.equal(verifyAdminCredentials('  stansa  ', 'stansajuara'), true);
+  assert.equal(verifyAdminCredentials('stansa', 'wrongpass'), false);
+  assert.equal(verifyAdminCredentials('admin', 'stansajuara'), false);
+  assert.equal(verifyAdminCredentials('', ''), false);
 });

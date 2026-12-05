@@ -7,8 +7,12 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { Header } from '../components/Header';
-import { StudentConfirmModal } from '../components/StudentConfirmModal';
+import { SchoolLogo } from '../components/SchoolLogo';
 import { StudentExamStartedView } from '../components/StudentExamStartedView';
+import {
+  WELCOME_COUNTDOWN_SECONDS,
+  getNextCountdownValue,
+} from '../utils/adminAuth';
 import {
   SCHOOL_INFO,
   decodeExamConfig,
@@ -40,6 +44,7 @@ type StudentPageState =
   | 'LOADING'
   | 'INVALID'
   | 'INVALID_DURATION'
+  | 'WELCOME'
   | 'VERIFICATION'
   | 'EXAM_STARTED';
 
@@ -67,12 +72,14 @@ export function StudentExamPage({ encodedConfig }: StudentExamPageProps) {
     selectedClass: false,
   });
   const [submitAttempted, setSubmitAttempted] = useState(false);
-  const [isConfirmOpen, setIsConfirmOpen] = useState(false);
+  const [welcomeCountdown, setWelcomeCountdown] = useState<number>(
+    WELCOME_COUNTDOWN_SECONDS
+  );
   const [initialFullscreenFailed, setInitialFullscreenFailed] = useState(false);
 
   useEffect(() => {
     setPageState('LOADING');
-    setIsConfirmOpen(false);
+    setWelcomeCountdown(WELCOME_COUNTDOWN_SECONDS);
 
     const timer = window.setTimeout(() => {
       const decoded = decodeExamConfig(encodedConfig);
@@ -116,12 +123,33 @@ export function StudentExamPage({ encodedConfig }: StudentExamPageProps) {
         setPageState('EXAM_STARTED');
       } else {
         setActiveSession(null);
-        setPageState('VERIFICATION');
+        setWelcomeCountdown(WELCOME_COUNTDOWN_SECONDS);
+        setPageState('WELCOME');
       }
     }, 150);
 
     return () => window.clearTimeout(timer);
   }, [encodedConfig]);
+
+  // Automatic 5-second Welcome Countdown (5 -> 4 -> 3 -> 2 -> 1 -> IDENTITAS PESERTA)
+  // Does NOT start the exam timer.
+  useEffect(() => {
+    if (pageState !== 'WELCOME') return;
+
+    const intervalId = window.setInterval(() => {
+      setWelcomeCountdown((prev) => {
+        const next = getNextCountdownValue(prev);
+        if (next <= 0) {
+          window.clearInterval(intervalId);
+          setPageState('VERIFICATION');
+          return 0;
+        }
+        return next;
+      });
+    }, 1000);
+
+    return () => window.clearInterval(intervalId);
+  }, [pageState]);
 
   const entryInput = { fullName, studentId, selectedClass };
   const allowedClasses = config?.classes ?? [];
@@ -143,7 +171,7 @@ export function StudentExamPage({ encodedConfig }: StudentExamPageProps) {
         : undefined,
   };
 
-  const handleOpenConfirm = (e: FormEvent<HTMLFormElement>) => {
+  const handleStartExam = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setSubmitAttempted(true);
 
@@ -151,13 +179,7 @@ export function StudentExamPage({ encodedConfig }: StudentExamPageProps) {
       return;
     }
 
-    setIsConfirmOpen(true);
-  };
-
-  const handleConfirmStartExam = async () => {
-    if (!config || !canStartExam) return;
     if (!isValidExamDuration(config.durationMinutes)) {
-      setIsConfirmOpen(false);
       setPageState('INVALID_DURATION');
       return;
     }
@@ -165,7 +187,7 @@ export function StudentExamPage({ encodedConfig }: StudentExamPageProps) {
     const session = createStudentSession(config.examId, entryInput);
     saveStudentSession(session);
 
-    // Always initialize timestamp-based exam timer immediately on YA, MULAI UJIAN
+    // Initialize timestamp-based exam timer ONLY when student clicks MULAI UJIAN
     initializeOrLoadExamTimer(config.examId, config.durationMinutes, Date.now());
 
     // Trigger Fullscreen API directly inside the user click gesture using effective Global Security Policy
@@ -178,7 +200,6 @@ export function StudentExamPage({ encodedConfig }: StudentExamPageProps) {
     }
 
     setActiveSession(session);
-    setIsConfirmOpen(false);
     setPageState('EXAM_STARTED');
   };
 
@@ -265,6 +286,48 @@ export function StudentExamPage({ encodedConfig }: StudentExamPageProps) {
           </div>
         )}
 
+        {pageState === 'WELCOME' && config && (
+          <div className="mx-auto flex w-full max-w-[540px] flex-1 flex-col justify-center px-4 py-10 sm:px-6">
+            <section
+              data-testid="welcome-screen"
+              role="status"
+              aria-live="polite"
+              className="rounded-2xl border border-slate-200 bg-white px-6 py-10 text-center shadow-xs sm:px-10 sm:py-12"
+            >
+              <div className="flex justify-center">
+                <SchoolLogo size="lg" />
+              </div>
+
+              <p className="mt-6 text-sm font-semibold text-slate-600 sm:text-base">
+                Selamat Datang Di
+              </p>
+
+              <h1 className="mt-1.5 text-2xl font-extrabold tracking-tight text-slate-950 sm:text-3xl">
+                {SCHOOL_INFO.appName} SYSTEM
+              </h1>
+
+              <p className="mt-1.5 text-sm font-semibold text-blue-700 sm:text-base">
+                {SCHOOL_INFO.subtitle}
+              </p>
+
+              <div className="mt-8 border-t border-slate-100 pt-7">
+                <p className="text-sm font-medium text-slate-600">
+                  Mempersiapkan ujian...
+                </p>
+
+                <div className="mx-auto mt-4 flex h-20 w-20 items-center justify-center rounded-2xl border border-blue-100 bg-blue-50/70">
+                  <span
+                    data-testid="welcome-countdown"
+                    className="font-mono text-4xl font-extrabold text-blue-700 tabular-nums"
+                  >
+                    {welcomeCountdown}
+                  </span>
+                </div>
+              </div>
+            </section>
+          </div>
+        )}
+
         {pageState === 'VERIFICATION' && config && (
           <div className="mx-auto w-full max-w-[640px] flex-1 px-4 py-6 sm:px-6 sm:py-10">
             {/* Loaded Status Notice */}
@@ -337,7 +400,7 @@ export function StudentExamPage({ encodedConfig }: StudentExamPageProps) {
                       id="participant-form-heading"
                       className="text-base font-extrabold tracking-normal text-slate-900 sm:text-lg"
                     >
-                      DATA PESERTA
+                      IDENTITAS PESERTA
                     </h2>
                     <p className="text-xs text-slate-500">
                       Isi identitas Anda dengan benar sebelum memulai ujian.
@@ -346,10 +409,10 @@ export function StudentExamPage({ encodedConfig }: StudentExamPageProps) {
                 </div>
 
                 <form
-                  onSubmit={handleOpenConfirm}
+                  onSubmit={handleStartExam}
                   noValidate
                   className="mt-5 space-y-5"
-                  aria-label="Formulir verifikasi data peserta"
+                  aria-label="Formulir identitas peserta"
                 >
                   {/* Nama Lengkap */}
                   <div>
@@ -390,13 +453,13 @@ export function StudentExamPage({ encodedConfig }: StudentExamPageProps) {
                     )}
                   </div>
 
-                  {/* NIS / NISN */}
+                  {/* NIS/NISN/NO-PESERTA */}
                   <div>
                     <label
                       htmlFor="student-id-input"
                       className="block text-sm font-semibold text-slate-800"
                     >
-                      NIS / NISN{' '}
+                      NIS/NISN/NO-PESERTA{' '}
                       <span className="text-red-600" aria-hidden="true">
                         *
                       </span>
@@ -404,13 +467,12 @@ export function StudentExamPage({ encodedConfig }: StudentExamPageProps) {
                     <input
                       id="student-id-input"
                       type="text"
-                      inputMode="numeric"
                       value={studentId}
                       onChange={(e) => setStudentId(e.target.value)}
                       onBlur={() =>
                         setTouched((prev) => ({ ...prev, studentId: true }))
                       }
-                      placeholder="Masukkan NIS / NISN"
+                      placeholder="Masukkan NIS/NISN/NO-PESERTA"
                       autoComplete="off"
                       aria-required="true"
                       aria-invalid={Boolean(visibleErrors.studentId)}
@@ -476,24 +538,24 @@ export function StudentExamPage({ encodedConfig }: StudentExamPageProps) {
                     )}
                   </div>
 
-                  {/* Submit Button */}
+                  {/* Submit Button — hanya muncul setelah seluruh identitas peserta selesai diisi */}
                   <div className="pt-1">
-                    <button
-                      type="submit"
-                      disabled={!canStartExam}
-                      className={`inline-flex min-h-[52px] w-full items-center justify-center gap-2 rounded-xl px-5 py-3 text-sm font-extrabold tracking-wide transition-colors duration-150 sm:text-base whitespace-nowrap ${
-                        canStartExam
-                          ? 'cursor-pointer bg-blue-700 text-white shadow-xs hover:bg-blue-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-500'
-                          : 'cursor-not-allowed bg-slate-200 text-slate-500'
-                      }`}
-                    >
-                      <Play className="h-4 w-4 shrink-0" aria-hidden="true" />
-                      MULAI UJIAN
-                    </button>
-
-                    {!canStartExam && (
-                      <p className="mt-2.5 text-center text-xs font-medium text-slate-500">
-                        Lengkapi data peserta terlebih dahulu.
+                    {canStartExam ? (
+                      <button
+                        type="submit"
+                        data-testid="start-exam-button"
+                        className="inline-flex min-h-[52px] w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-blue-700 px-5 py-3 text-sm font-extrabold tracking-wide text-white shadow-xs transition-colors duration-150 hover:bg-blue-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-500 sm:text-base whitespace-nowrap"
+                      >
+                        <Play className="h-4 w-4 shrink-0" aria-hidden="true" />
+                        MULAI UJIAN
+                      </button>
+                    ) : (
+                      <p
+                        data-testid="identity-incomplete-hint"
+                        className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-center text-xs font-medium text-slate-600"
+                      >
+                        Lengkapi Nama Lengkap, NIS/NISN/NO-PESERTA, dan Kelas untuk
+                        menampilkan tombol Mulai Ujian.
                       </p>
                     )}
                   </div>
@@ -504,18 +566,6 @@ export function StudentExamPage({ encodedConfig }: StudentExamPageProps) {
         )}
 
       </main>
-
-      {config && (
-        <StudentConfirmModal
-          isOpen={isConfirmOpen}
-          config={config}
-          studentName={fullName}
-          studentId={studentId}
-          studentClass={selectedClass}
-          onCancel={() => setIsConfirmOpen(false)}
-          onConfirm={handleConfirmStartExam}
-        />
-      )}
 
       <footer className="border-t border-slate-200 bg-white">
         <div className="mx-auto flex max-w-4xl items-center justify-center px-4 py-4 text-xs text-slate-500 sm:px-6">

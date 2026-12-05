@@ -545,15 +545,15 @@ export function validateStudentEntry(
   const errors: StudentEntryErrors = {};
 
   if (!input.fullName.trim()) {
-    errors.fullName = 'Nama lengkap wajib diisi.';
+    errors.fullName = 'Nama Lengkap wajib diisi.';
   }
 
   if (!input.studentId.trim()) {
-    errors.studentId = 'NIS/NISN wajib diisi.';
+    errors.studentId = 'NIS/NISN/NO-PESERTA wajib diisi.';
   }
 
   if (!input.selectedClass || !allowedClasses.includes(input.selectedClass)) {
-    errors.selectedClass = 'Silakan pilih kelas.';
+    errors.selectedClass = 'Kelas wajib diisi.';
   }
 
   return errors;

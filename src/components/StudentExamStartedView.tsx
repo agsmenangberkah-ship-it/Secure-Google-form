@@ -411,7 +411,7 @@ export function StudentExamStartedView({
                   </strong>
                 </p>
                 <p className="mt-0.5 tabular-nums">
-                  NIS/NISN:{' '}
+                  NIS/NISN/NO-PESERTA:{' '}
                   <strong className="font-mono font-bold text-slate-900">
                     {session.studentId}
                   </strong>{' '}
@@ -510,7 +510,7 @@ export function StudentExamStartedView({
                   </strong>
                 </p>
                 <p className="mt-0.5 tabular-nums">
-                  NIS/NISN:{' '}
+                  NIS/NISN/NO-PESERTA:{' '}
                   <strong className="font-mono font-bold text-slate-900">
                     {session.studentId}
                   </strong>{' '}
@@ -644,7 +644,7 @@ export function StudentExamStartedView({
                   </strong>
                 </p>
                 <p className="mt-0.5 tabular-nums">
-                  NIS/NISN:{' '}
+                  NIS/NISN/NO-PESERTA:{' '}
                   <strong className="font-mono font-bold text-slate-900">
                     {session.studentId}
                   </strong>{' '}

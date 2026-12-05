@@ -1,9 +1,22 @@
 import { useRef, useState, type FormEvent } from 'react';
-import { AlertCircle, Clock, FileText, Link2, Lock, QrCode } from 'lucide-react';
+import {
+  AlertCircle,
+  Clock,
+  FileText,
+  Link2,
+  Lock,
+  LogOut,
+  QrCode,
+} from 'lucide-react';
+import { AdminLoginView } from '../components/AdminLoginView';
 import { ExamResultCard } from '../components/ExamResultCard';
 import { Header } from '../components/Header';
 import { PrintQrSheet } from '../components/PrintQrSheet';
 import { SecurityConfigCard } from '../components/SecurityConfigCard';
+import {
+  clearAdminAuthSession,
+  loadAdminAuthSession,
+} from '../utils/adminAuth';
 import {
   CLASSES_BY_LEVEL,
   DEFAULT_SECURITY_CONFIG,
@@ -27,6 +40,9 @@ interface AdminPageProps {
 }
 
 export function AdminPage({ onNavigate }: AdminPageProps) {
+  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() =>
+    loadAdminAuthSession()
+  );
   const [examName, setExamName] = useState('');
   const [level, setLevel] = useState<GradeLevel | ''>('');
   const [selectedClasses, setSelectedClasses] = useState<string[]>([]);
@@ -159,6 +175,20 @@ export function AdminPage({ onNavigate }: AdminPageProps) {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  const handleAdminLogout = () => {
+    clearAdminAuthSession();
+    setIsAuthenticated(false);
+  };
+
+  if (!isAuthenticated) {
+    return (
+      <AdminLoginView
+        onSuccess={() => setIsAuthenticated(true)}
+        onNavigate={onNavigate}
+      />
+    );
+  }
+
   const errorCount = Object.keys(errors).length;
 
   return (
@@ -175,12 +205,22 @@ export function AdminPage({ onNavigate }: AdminPageProps) {
               Panel Pembuatan Ujian
             </h1>
           </div>
-          <p className="text-xs text-slate-500">
-            Origin aktif:{' '}
-            <span className="font-mono font-medium text-slate-700">
-              {window.location.origin}
-            </span>
-          </p>
+          <div className="flex flex-wrap items-center gap-3">
+            <p className="text-xs text-slate-500">
+              Origin aktif:{' '}
+              <span className="font-mono font-medium text-slate-700">
+                {window.location.origin}
+              </span>
+            </p>
+            <button
+              type="button"
+              onClick={handleAdminLogout}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-100 whitespace-nowrap"
+            >
+              <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+              Keluar Admin
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
