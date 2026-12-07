@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type MutableRefObject } from 'react';
 import {
   GLOBAL_SECURITY_POLICY,
   resolveEffectiveSecurityConfig,
@@ -16,6 +16,7 @@ import {
   hasAnyActiveSecurity,
   isViolationTypeEnabled,
   logSecurityDebug,
+  shouldAllowFullscreenExitAfterScreenOff,
   type IncidentCorrelationState,
   type ViolationEventInput,
   type ViolationType,
@@ -38,12 +39,22 @@ interface UseExamSecurityOptions {
   isExamStarted: boolean;
   isMobile: boolean;
   isLocked?: boolean;
+  /** Timestamp ref (ms) until which internal Google Form iframe reload is guarded as ALLOW */
+  internalReloadGuardUntilRef?: MutableRefObject<number>;
   onViolation: (input: ViolationEventInput) => void;
   onReturnFromLeave?: (type: ViolationType) => void;
   onFullscreenChange?: (active: boolean) => void;
 }
 
 const BLUR_SETTLE_DELAY_MS = 80;
+
+function readNativeScreenOffFlag(): boolean {
+  if (typeof window === 'undefined') return false;
+  return Boolean(
+    (window as unknown as { __STANSA_SCREEN_OFF__?: boolean })
+      .__STANSA_SCREEN_OFF__
+  );
+}
 
 function readCurrentViewportDimensions(): ViewportDimensions {
   const vv = typeof window !== 'undefined' ? window.visualViewport : null;
@@ -55,10 +66,24 @@ function readCurrentViewportDimensions(): ViewportDimensions {
     vv && Number.isFinite(vv.height) && vv.height > 0
       ? Math.round(vv.height)
       : window.innerHeight;
+  const scale =
+    vv && typeof vv.scale === 'number' && Number.isFinite(vv.scale) && vv.scale > 0
+      ? vv.scale
+      : 1;
+  const devicePixelRatio =
+    typeof window.devicePixelRatio === 'number' &&
+    Number.isFinite(window.devicePixelRatio) &&
+    window.devicePixelRatio > 0
+      ? window.devicePixelRatio
+      : 1;
 
   return {
     width,
     height,
+    innerWidth: window.innerWidth,
+    innerHeight: window.innerHeight,
+    scale,
+    devicePixelRatio,
     outerWidth: window.outerWidth,
     outerHeight: window.outerHeight,
     screenAvailWidth: window.screen?.availWidth,
@@ -82,6 +107,7 @@ export function useExamSecurity({
   isExamStarted,
   isMobile,
   isLocked = false,
+  internalReloadGuardUntilRef,
   onViolation,
   onReturnFromLeave,
   onFullscreenChange,
@@ -98,6 +124,9 @@ export function useExamSecurity({
   const wasFullscreenRef = useRef<boolean>(isDocumentFullscreen());
   const keyboardOpenRef = useRef<boolean>(false);
   const lastKeyboardTransitionAtRef = useRef<number>(0);
+  const lastUserInteractionAtRef = useRef<number>(Date.now());
+  const nativeScreenOffRef = useRef<boolean>(false);
+  const lastAllowedScreenOffAtRef = useRef<number>(0);
   const baselineViewportRef = useRef<ViewportDimensions | null>(null);
   const hadWindowFocusRef = useRef<boolean>(true);
 
@@ -171,11 +200,36 @@ export function useExamSecurity({
     wasFullscreenRef.current = isDocumentFullscreen();
     baselineViewportRef.current = readCurrentViewportDimensions();
     keyboardOpenRef.current = false;
+    lastUserInteractionAtRef.current = Date.now();
+    nativeScreenOffRef.current = readNativeScreenOffFlag();
+    lastAllowedScreenOffAtRef.current = 0;
     hadWindowFocusRef.current =
       typeof document.hasFocus === 'function' ? document.hasFocus() : true;
 
     let pendingBlurTimer: number | null = null;
     let focusPollInterval: number | null = null;
+
+    const isInternalReloadActive = () =>
+      Boolean(
+        internalReloadGuardUntilRef &&
+          Date.now() <= internalReloadGuardUntilRef.current
+      );
+
+    const markUserInteraction = () => {
+      lastUserInteractionAtRef.current = Date.now();
+    };
+
+    const handleNativeScreenOff = () => {
+      nativeScreenOffRef.current = true;
+      lastAllowedScreenOffAtRef.current = Date.now();
+      logSecurityDebug('Native screen-off signal received: ALLOWED');
+    };
+
+    const handleNativeScreenOn = () => {
+      nativeScreenOffRef.current = false;
+      lastUserInteractionAtRef.current = Date.now();
+      logSecurityDebug('Native screen-on signal received');
+    };
 
     const clearPendingBlur = () => {
       if (pendingBlurTimer !== null) {
@@ -314,7 +368,14 @@ export function useExamSecurity({
         decision.reason === 'KEYBOARD_CLOSE'
       ) {
         lastKeyboardTransitionAtRef.current = Date.now();
+        lastUserInteractionAtRef.current = Date.now();
         logSecurityDebug(`Keyboard detected: ALLOWED (${decision.reason})`);
+      } else if (decision.reason === 'ZOOM_CHANGE') {
+        lastUserInteractionAtRef.current = Date.now();
+        logSecurityDebug('Zoom detected: ALLOWED', {
+          scale: current.scale,
+          dpr: current.devicePixelRatio,
+        });
       }
 
       if (decision.shouldRecalibrateBaseline) {
@@ -337,7 +398,7 @@ export function useExamSecurity({
       }, 250);
     };
 
-    // Priority 1: visibilitychange (most reliable on Android/iOS Home, Recent Apps, App Switch, Tab Switch)
+    // Priority 1: visibilitychange (distinguishes Screen Timeout / Auto Sleep from App/Tab Switch)
     const handleVisibilityChange = () => {
       if (!isExamStarted || !focusMonitorEnabled) return;
 
@@ -345,6 +406,7 @@ export function useExamSecurity({
         logSecurityDebug('Event: DOCUMENT_HIDDEN');
         clearPendingBlur();
         hadWindowFocusRef.current = false;
+        const now = Date.now();
         const activeMeta = getActiveElementMeta();
         const decision = classifyFocusLossEvent({
           trigger: 'visibility_hidden',
@@ -354,12 +416,20 @@ export function useExamSecurity({
           activeElementTag: activeMeta.tagName,
           isContentEditable: activeMeta.isContentEditable,
           keyboardOpen: keyboardOpenRef.current,
-          msSinceKeyboardTransition:
-            Date.now() - lastKeyboardTransitionAtRef.current,
+          msSinceKeyboardTransition: now - lastKeyboardTransitionAtRef.current,
+          msSinceLastInteraction: now - lastUserInteractionAtRef.current,
+          nativeScreenOff:
+            nativeScreenOffRef.current || readNativeScreenOffFlag(),
+          isInternalIframeReload: isInternalReloadActive(),
           security: activeSecurityConfig,
         });
 
-        if (decision.action === 'VIOLATION' && decision.violationType) {
+        if (decision.action === 'ALLOW' && decision.isScreenTimeout) {
+          lastAllowedScreenOffAtRef.current = now;
+          logSecurityDebug(
+            `Screen timeout / auto sleep allowed: ${decision.reason}`
+          );
+        } else if (decision.action === 'VIOLATION' && decision.violationType) {
           leftPageRef.current = true;
           pendingReturnTypeRef.current = decision.violationType;
           saveTabSwitchEvent(examId);
@@ -369,6 +439,8 @@ export function useExamSecurity({
           });
         }
       } else if (document.visibilityState === 'visible') {
+        nativeScreenOffRef.current = false;
+        lastUserInteractionAtRef.current = Date.now();
         hadWindowFocusRef.current =
           typeof document.hasFocus === 'function' ? document.hasFocus() : true;
         if (leftPageRef.current) {
@@ -388,6 +460,7 @@ export function useExamSecurity({
       logSecurityDebug('Event: PAGE_HIDDEN');
       clearPendingBlur();
       hadWindowFocusRef.current = false;
+      const now = Date.now();
       const activeMeta = getActiveElementMeta();
       const decision = classifyFocusLossEvent({
         trigger: 'pagehide',
@@ -397,12 +470,20 @@ export function useExamSecurity({
         activeElementTag: activeMeta.tagName,
         isContentEditable: activeMeta.isContentEditable,
         keyboardOpen: keyboardOpenRef.current,
-        msSinceKeyboardTransition:
-          Date.now() - lastKeyboardTransitionAtRef.current,
+        msSinceKeyboardTransition: now - lastKeyboardTransitionAtRef.current,
+        msSinceLastInteraction: now - lastUserInteractionAtRef.current,
+        nativeScreenOff:
+          nativeScreenOffRef.current || readNativeScreenOffFlag(),
+        isInternalIframeReload: isInternalReloadActive(),
         security: activeSecurityConfig,
       });
 
-      if (decision.action === 'VIOLATION' && decision.violationType) {
+      if (decision.action === 'ALLOW' && decision.isScreenTimeout) {
+        lastAllowedScreenOffAtRef.current = now;
+        logSecurityDebug(
+          `Screen timeout / auto sleep allowed on pagehide: ${decision.reason}`
+        );
+      } else if (decision.action === 'VIOLATION' && decision.violationType) {
         leftPageRef.current = true;
         pendingReturnTypeRef.current = decision.violationType;
         saveTabSwitchEvent(examId);
@@ -415,6 +496,8 @@ export function useExamSecurity({
 
     const handlePageShow = () => {
       if (!isExamStarted || !focusMonitorEnabled) return;
+      nativeScreenOffRef.current = false;
+      lastUserInteractionAtRef.current = Date.now();
       hadWindowFocusRef.current =
         typeof document.hasFocus === 'function' ? document.hasFocus() : true;
       if (leftPageRef.current && document.visibilityState === 'visible') {
@@ -428,8 +511,8 @@ export function useExamSecurity({
     };
 
     // Priority 3: window blur / focus
-    // Flow: WINDOW BLUR -> CHECK KEYBOARD & IFRAME FOCUS (document.hasFocus())
-    //   YES (typing / Android keyboard / clicking inside Google Form) => ALLOW
+    // Flow: WINDOW BLUR -> CHECK INTERNAL IFRAME RELOAD, KEYBOARD & IFRAME FOCUS (document.hasFocus())
+    //   YES (internal reload / typing / Android keyboard / clicking inside Google Form) => ALLOW
     //   NO  (!document.hasFocus() while visible: external overlay / AI assistant / chat bubble / floating window) => EXTERNAL_OVERLAY
     const handleWindowBlur = () => {
       if (!isExamStarted || !focusMonitorEnabled) return;
@@ -441,6 +524,7 @@ export function useExamSecurity({
         pendingBlurTimer = null;
         if (document.visibilityState === 'hidden') return;
 
+        const now = Date.now();
         const activeMeta = getActiveElementMeta();
         const hasFocus =
           typeof document.hasFocus === 'function' ? document.hasFocus() : false;
@@ -453,8 +537,11 @@ export function useExamSecurity({
           activeElementTag: activeMeta.tagName,
           isContentEditable: activeMeta.isContentEditable,
           keyboardOpen: keyboardOpenRef.current,
-          msSinceKeyboardTransition:
-            Date.now() - lastKeyboardTransitionAtRef.current,
+          msSinceKeyboardTransition: now - lastKeyboardTransitionAtRef.current,
+          msSinceLastInteraction: now - lastUserInteractionAtRef.current,
+          nativeScreenOff:
+            nativeScreenOffRef.current || readNativeScreenOffFlag(),
+          isInternalIframeReload: isInternalReloadActive(),
           security: activeSecurityConfig,
         });
 
@@ -474,6 +561,7 @@ export function useExamSecurity({
 
     const handleWindowFocus = () => {
       clearPendingBlur();
+      nativeScreenOffRef.current = false;
       hadWindowFocusRef.current = true;
       if (leftPageRef.current && document.visibilityState === 'visible') {
         const returnType =
@@ -530,6 +618,21 @@ export function useExamSecurity({
         }, 200);
       } else if (wasFullscreenRef.current) {
         wasFullscreenRef.current = false;
+        const allowDueToScreenOff = shouldAllowFullscreenExitAfterScreenOff({
+          lastAllowedScreenOffAtMs: lastAllowedScreenOffAtRef.current,
+          nowMs: Date.now(),
+          documentVisible: document.visibilityState === 'visible',
+          nativeScreenOff:
+            nativeScreenOffRef.current || readNativeScreenOffFlag(),
+        });
+
+        if (allowDueToScreenOff) {
+          logSecurityDebug(
+            'Fullscreen exit caused by automatic screen timeout: ALLOWED'
+          );
+          return;
+        }
+
         logSecurityDebug('Event: FULLSCREEN_EXIT');
         if (
           activeSecurityConfig.fullscreen &&
@@ -542,6 +645,18 @@ export function useExamSecurity({
         }
       }
     };
+
+    // Passive user-activity & optional Android WebView/Capacitor screen-state listeners
+    window.addEventListener('pointerdown', markUserInteraction, { passive: true });
+    window.addEventListener('pointermove', markUserInteraction, { passive: true });
+    window.addEventListener('touchstart', markUserInteraction, { passive: true });
+    window.addEventListener('touchmove', markUserInteraction, { passive: true });
+    window.addEventListener('mousedown', markUserInteraction, { passive: true });
+    window.addEventListener('keydown', markUserInteraction, { passive: true });
+    window.addEventListener('wheel', markUserInteraction, { passive: true });
+    window.addEventListener('scroll', markUserInteraction, { passive: true });
+    window.addEventListener('stansa:screen-off', handleNativeScreenOff);
+    window.addEventListener('stansa:screen-on', handleNativeScreenOn);
 
     // Attach listeners once (strictly using merged Global Security Policy config)
     if (activeSecurityConfig.blockCopy) {
@@ -587,6 +702,7 @@ export function useExamSecurity({
         const currentlyFocused = document.hasFocus();
         if (hadWindowFocusRef.current && !currentlyFocused) {
           hadWindowFocusRef.current = false;
+          const now = Date.now();
           const activeMeta = getActiveElementMeta();
           const decision = classifyFocusLossEvent({
             trigger: 'focus_poll',
@@ -596,8 +712,11 @@ export function useExamSecurity({
             activeElementTag: activeMeta.tagName,
             isContentEditable: activeMeta.isContentEditable,
             keyboardOpen: keyboardOpenRef.current,
-            msSinceKeyboardTransition:
-              Date.now() - lastKeyboardTransitionAtRef.current,
+            msSinceKeyboardTransition: now - lastKeyboardTransitionAtRef.current,
+            msSinceLastInteraction: now - lastUserInteractionAtRef.current,
+            nativeScreenOff:
+              nativeScreenOffRef.current || readNativeScreenOffFlag(),
+            isInternalIframeReload: isInternalReloadActive(),
             security: activeSecurityConfig,
           });
 
@@ -635,6 +754,16 @@ export function useExamSecurity({
         window.clearInterval(focusPollInterval);
         focusPollInterval = null;
       }
+      window.removeEventListener('pointerdown', markUserInteraction);
+      window.removeEventListener('pointermove', markUserInteraction);
+      window.removeEventListener('touchstart', markUserInteraction);
+      window.removeEventListener('touchmove', markUserInteraction);
+      window.removeEventListener('mousedown', markUserInteraction);
+      window.removeEventListener('keydown', markUserInteraction);
+      window.removeEventListener('wheel', markUserInteraction);
+      window.removeEventListener('scroll', markUserInteraction);
+      window.removeEventListener('stansa:screen-off', handleNativeScreenOff);
+      window.removeEventListener('stansa:screen-on', handleNativeScreenOn);
       if (activeSecurityConfig.blockCopy) {
         document.removeEventListener('copy', handleCopy, true);
       }

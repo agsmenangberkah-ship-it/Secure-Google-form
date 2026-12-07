@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -29,7 +29,10 @@ import {
   type StudentExamSession,
 } from '../utils/studentSession';
 import { requestAppFullscreen } from '../utils/examMode';
-import { loadViolationHistory } from '../utils/examSecurity';
+import {
+  getScreenTimeoutVerificationStatus,
+  loadViolationHistory,
+} from '../utils/examSecurity';
 import {
   initializeOrLoadExamTimer,
   isPersistedExamExpired,
@@ -76,6 +79,10 @@ export function StudentExamPage({ encodedConfig }: StudentExamPageProps) {
     WELCOME_COUNTDOWN_SECONDS
   );
   const [initialFullscreenFailed, setInitialFullscreenFailed] = useState(false);
+  const screenTimeoutInfo = useMemo(
+    () => getScreenTimeoutVerificationStatus(),
+    []
+  );
 
   useEffect(() => {
     setPageState('LOADING');
@@ -384,6 +391,41 @@ export function StudentExamPage({ encodedConfig }: StudentExamPageProps) {
                     </dd>
                   </div>
                 </dl>
+              </section>
+
+              {/* Device Warning: Screen Timeout / Auto Sleep (DEVICE WARNING, BUKAN VIOLATION) */}
+              <section
+                data-testid="screen-timeout-warning"
+                data-verification-status={screenTimeoutInfo.status}
+                aria-labelledby="screen-timeout-warning-heading"
+                className="border-b border-amber-200 bg-amber-50/80 px-5 py-4 sm:px-7"
+              >
+                <div className="flex items-start gap-3">
+                  <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-100 text-amber-800">
+                    <AlertTriangle className="h-4 w-4" aria-hidden="true" />
+                  </div>
+                  <div className="min-w-0 space-y-1.5 text-xs leading-relaxed text-amber-950 sm:text-sm">
+                    <h2
+                      id="screen-timeout-warning-heading"
+                      className="text-xs font-extrabold tracking-wide text-amber-900 sm:text-sm"
+                    >
+                      PERIKSA PENGATURAN LAYAR
+                    </h2>
+                    <p>
+                      Pastikan <strong>Screen Off / Sleep otomatis</strong>{' '}
+                      diatur ke durasi paling lama yang tersedia (misalnya 10
+                      menit, 30 menit, atau Never). Tujuannya agar layar tidak
+                      mati saat membaca materi dan mengerjakan soal.
+                    </p>
+                    <p className="font-semibold text-amber-900">
+                      Catatan: Jika layar mati otomatis karena Screen Timeout,
+                      hal tersebut BUKAN pelanggaran ujian.
+                    </p>
+                    <p className="border-t border-amber-200/80 pt-1.5 text-[11px] font-medium text-amber-800 sm:text-xs">
+                      {screenTimeoutInfo.message}
+                    </p>
+                  </div>
+                </div>
               </section>
 
               {/* Participant Data Form Section */}

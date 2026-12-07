@@ -97,6 +97,12 @@ export const KEYBOARD_VIEWPORT_MIN_DELTA_PX = 100;
 export const KEYBOARD_WIDTH_TOLERANCE_PX = 24;
 export const KEYBOARD_TRANSITION_GRACE_MS = 900;
 export const FOCUS_POLL_INTERVAL_MS = 400;
+export const SCREEN_TIMEOUT_IDLE_MS = 15_000;
+export const SCREEN_OFF_FULLSCREEN_GRACE_MS = 4_000;
+export const INTERNAL_IFRAME_RELOAD_GRACE_MS = 2_500;
+export const IFRAME_LOAD_TIMEOUT_MS = 15_000;
+export const ZOOM_SCALE_EPSILON = 0.02;
+export const ZOOM_DPR_EPSILON = 0.05;
 
 export const EXIT_VIOLATION_TYPES: readonly ViolationType[] = [
   'APP_SWITCH',
@@ -433,6 +439,10 @@ export function isEditableElementInfo(
 export interface ViewportDimensions {
   width: number;
   height: number;
+  innerWidth?: number;
+  innerHeight?: number;
+  scale?: number;
+  devicePixelRatio?: number;
   outerWidth?: number;
   outerHeight?: number;
   screenAvailWidth?: number;
@@ -456,6 +466,7 @@ export interface ViewportTransitionDecision {
   reason:
     | 'KEYBOARD_OPEN'
     | 'KEYBOARD_CLOSE'
+    | 'ZOOM_CHANGE'
     | 'ORIENTATION_CHANGE'
     | 'NORMAL_RESIZE'
     | 'SPLIT_SCREEN_INDICATION';
@@ -465,11 +476,11 @@ export interface ViewportTransitionDecision {
 }
 
 /**
- * Evaluates visualViewport / window resize events with strict Android Virtual Keyboard exemption.
- * - Vertical-only viewport shrink while document is visible & input/iframe focused -> KEYBOARD_OPEN (ALLOW).
- * - Vertical-only viewport restore after keyboard open -> KEYBOARD_CLOSE (ALLOW).
- * - Portrait <-> Landscape rotation -> ORIENTATION_CHANGE (ALLOW + recalibrate baseline).
- * - Significant horizontal width shrink or non-keyboard outer window split-screen shrink -> SPLIT_SCREEN (VIOLATION).
+ * Evaluates visualViewport / window resize events with strict exemptions for:
+ * - Pinch zoom & browser zoom -> ZOOM_CHANGE (ALLOW, never treated as split-screen or violation).
+ * - Portrait <-> Landscape rotation -> ORIENTATION_CHANGE (ALLOW + recalibrate baseline, never treated as zoom).
+ * - Android virtual keyboard open/close -> KEYBOARD_OPEN / KEYBOARD_CLOSE (ALLOW).
+ * - Horizontal width split shrink or non-keyboard vertical outer window split-screen shrink -> SPLIT_SCREEN (VIOLATION).
  */
 export function evaluateViewportTransition(
   input: ViewportTransitionInput
@@ -496,14 +507,30 @@ export function evaluateViewportTransition(
     };
   }
 
-  const widthDelta = Math.abs(current.width - baseline.width);
-  const heightDrop = baseline.height - current.height;
+  const baselineLayoutWidth =
+    typeof baseline.innerWidth === 'number' && baseline.innerWidth > 0
+      ? baseline.innerWidth
+      : baseline.width;
+  const baselineLayoutHeight =
+    typeof baseline.innerHeight === 'number' && baseline.innerHeight > 0
+      ? baseline.innerHeight
+      : baseline.height;
+  const currentLayoutWidth =
+    typeof current.innerWidth === 'number' && current.innerWidth > 0
+      ? current.innerWidth
+      : current.width;
+  const currentLayoutHeight =
+    typeof current.innerHeight === 'number' && current.innerHeight > 0
+      ? current.innerHeight
+      : current.height;
 
-  // Detect portrait <-> landscape orientation change so rotation is never flagged as split-screen
+  const layoutWidthDelta = Math.abs(currentLayoutWidth - baselineLayoutWidth);
+
+  // 1. Detect portrait <-> landscape orientation change first (never misclassify rotation as zoom or split-screen)
   const isOrientationSwap =
-    widthDelta > 80 &&
-    Math.abs(current.width - baseline.height) <= 110 &&
-    Math.abs(current.height - baseline.width) <= 110;
+    layoutWidthDelta > 80 &&
+    Math.abs(currentLayoutWidth - baselineLayoutHeight) <= 110 &&
+    Math.abs(currentLayoutHeight - baselineLayoutWidth) <= 110;
 
   if (isOrientationSwap) {
     return {
@@ -515,12 +542,89 @@ export function evaluateViewportTransition(
     };
   }
 
+  const baselineScale =
+    typeof baseline.scale === 'number' &&
+    Number.isFinite(baseline.scale) &&
+    baseline.scale > 0
+      ? baseline.scale
+      : 1;
+  const currentScale =
+    typeof current.scale === 'number' &&
+    Number.isFinite(current.scale) &&
+    current.scale > 0
+      ? current.scale
+      : 1;
+
+  // Check whether the real layout window width actually split-shrank (independent of pinch zoom)
+  const hasRealLayoutHorizontalSplit =
+    ultraSensitiveMode &&
+    currentLayoutWidth < baselineLayoutWidth * 0.78 &&
+    baselineLayoutWidth - currentLayoutWidth >= 100;
+
+  // 2. Pinch zoom in / zoom out (visualViewport.scale !== 1 or scale changed): ALWAYS ALLOW
+  //    unless the layout window itself also genuinely entered split-screen.
+  const isPinchZoomActive =
+    Math.abs(currentScale - 1) > ZOOM_SCALE_EPSILON ||
+    Math.abs(currentScale - baselineScale) > ZOOM_SCALE_EPSILON;
+
+  if (isPinchZoomActive && !hasRealLayoutHorizontalSplit) {
+    return {
+      action: 'ALLOW',
+      reason: 'ZOOM_CHANGE',
+      violationType: null,
+      keyboardOpen: wasKeyboardOpen,
+      shouldRecalibrateBaseline: false,
+    };
+  }
+
+  // 3. Browser page zoom (Ctrl+/Ctrl- or mobile text/browser zoom changing devicePixelRatio
+  //    while outer browser window physical width remains unchanged): ALWAYS ALLOW.
+  const baselineDpr =
+    typeof baseline.devicePixelRatio === 'number' &&
+    Number.isFinite(baseline.devicePixelRatio) &&
+    baseline.devicePixelRatio > 0
+      ? baseline.devicePixelRatio
+      : null;
+  const currentDpr =
+    typeof current.devicePixelRatio === 'number' &&
+    Number.isFinite(current.devicePixelRatio) &&
+    current.devicePixelRatio > 0
+      ? current.devicePixelRatio
+      : null;
+
+  if (
+    baselineDpr !== null &&
+    currentDpr !== null &&
+    Math.abs(currentDpr - baselineDpr) > ZOOM_DPR_EPSILON
+  ) {
+    const outerWidthPreserved =
+      typeof current.outerWidth === 'number' &&
+      typeof baseline.outerWidth === 'number' &&
+      baseline.outerWidth > 0 &&
+      Math.abs(current.outerWidth - baseline.outerWidth) <= 40;
+    const physicalWidthPreserved =
+      Math.abs(current.width * currentDpr - baseline.width * baselineDpr) <= 80;
+
+    if (outerWidthPreserved || physicalWidthPreserved) {
+      return {
+        action: 'ALLOW',
+        reason: 'ZOOM_CHANGE',
+        violationType: null,
+        keyboardOpen: wasKeyboardOpen,
+        shouldRecalibrateBaseline: true,
+      };
+    }
+  }
+
+  const widthDelta = Math.abs(current.width - baseline.width);
+  const heightDrop = baseline.height - current.height;
+
   const isEditableFocused = isEditableElementInfo(
     activeElementTag,
     isContentEditable
   );
 
-  // Android virtual keyboard opens: width stays unchanged, viewport height shrinks vertically while page stays visible
+  // 4. Android virtual keyboard opens: width stays unchanged, viewport height shrinks vertically while page stays visible
   if (
     widthDelta <= KEYBOARD_WIDTH_TOLERANCE_PX &&
     heightDrop >= KEYBOARD_VIEWPORT_MIN_DELTA_PX
@@ -559,7 +663,7 @@ export function evaluateViewportTransition(
     };
   }
 
-  // Android virtual keyboard closes: width unchanged, viewport height restores back near baseline
+  // 5. Android virtual keyboard closes: width unchanged, viewport height restores back near baseline
   if (
     wasKeyboardOpen &&
     widthDelta <= KEYBOARD_WIDTH_TOLERANCE_PX &&
@@ -574,7 +678,7 @@ export function evaluateViewportTransition(
     };
   }
 
-  // Horizontal split-screen / multi-window / floating-window resize: width shrinks substantially
+  // 6. Horizontal split-screen / multi-window / floating-window resize: width shrinks substantially
   if (
     ultraSensitiveMode &&
     current.width < baseline.width * 0.78 &&
@@ -621,21 +725,84 @@ export interface FocusLossEventInput {
   keyboardOpen: boolean;
   msSinceKeyboardTransition: number;
   security: SecurityConfig;
+  /** Elapsed ms since last user interaction (touch/pointer/key/scroll). Defaults to 0 (active). */
+  msSinceLastInteraction?: number;
+  /** Optional native Android WebView / Capacitor screen-off signal when available via feature detection. */
+  nativeScreenOff?: boolean;
+  /** True while STANSA internal "MUAT ULANG FORM" iframe reload is in progress. */
+  isInternalIframeReload?: boolean;
 }
 
 export interface FocusLossDecision {
   action: 'ALLOW' | 'VIOLATION';
   violationType: ViolationType | null;
   reason: string;
+  isScreenTimeout?: boolean;
+}
+
+export interface ScreenTimeoutVerificationInfo {
+  status: 'UNKNOWN' | 'VERIFIED';
+  message: string;
 }
 
 /**
- * Classifies browser-observable focus/visibility loss events.
- * Flow for WINDOW BLUR:
- *   WINDOW BLUR -> CHECK KEYBOARD / GOOGLE FORM IFRAME (with document.hasFocus())
- *     YES => ALLOW
- *     NO  => EXTERNAL_OVERLAY (when detectExternalOverlay / ultraSensitiveMode active)
- *            or APP_SWITCH / WINDOW_BLUR
+ * Honest platform capability check for Screen Timeout setting.
+ * Standard web browsers do NOT expose Android/OS Screen Timeout settings;
+ * never claim verification when the platform API does not provide it.
+ */
+export function getScreenTimeoutVerificationStatus(): ScreenTimeoutVerificationInfo {
+  if (typeof window !== 'undefined') {
+    const nativeCap = (
+      window as unknown as {
+        __STANSA_NATIVE_CAPABILITIES__?: {
+          screenTimeoutVerified?: boolean;
+          screenTimeoutLabel?: string;
+        };
+      }
+    ).__STANSA_NATIVE_CAPABILITIES__;
+
+    if (nativeCap?.screenTimeoutVerified) {
+      return {
+        status: 'VERIFIED',
+        message: nativeCap.screenTimeoutLabel
+          ? `Pengaturan layar terdeteksi melalui aplikasi: ${nativeCap.screenTimeoutLabel}.`
+          : 'Pengaturan layar terdeteksi melalui aplikasi perangkat.',
+      };
+    }
+  }
+
+  return {
+    status: 'UNKNOWN',
+    message:
+      'Pengaturan Screen Timeout tidak dapat diverifikasi oleh browser ini. Pastikan Screen Off/Sleep diatur ke durasi paling lama.',
+  };
+}
+
+/**
+ * Prevents false FULLSCREEN_EXIT violations when fullscreen was released strictly
+ * because the device screen turned off automatically (Screen Timeout / Auto Sleep).
+ */
+export function shouldAllowFullscreenExitAfterScreenOff(options: {
+  lastAllowedScreenOffAtMs: number;
+  nowMs: number;
+  documentVisible: boolean;
+  nativeScreenOff?: boolean;
+}): boolean {
+  const { lastAllowedScreenOffAtMs, nowMs, documentVisible, nativeScreenOff } =
+    options;
+  if (nativeScreenOff) return true;
+  if (lastAllowedScreenOffAtMs <= 0) return false;
+  if (!documentVisible) return true;
+  return nowMs - lastAllowedScreenOffAtMs <= SCREEN_OFF_FULLSCREEN_GRACE_MS;
+}
+
+/**
+ * Classifies browser-observable focus/visibility loss events with explicit event priority:
+ *   1. Internal iframe reload ("MUAT ULANG FORM") -> ALLOW
+ *   2. Screen Timeout / Automatic Screen Off (native signal OR extended idle auto-sleep on hide) -> ALLOW
+ *   3. Keyboard / Google Form iframe focus (document.hasFocus() === true) -> ALLOW
+ *   4. Active leave (Home / App Switch / Tab Switch) -> APP_SWITCH / TAB_SWITCH (VIOLATION)
+ *   5. External overlay / floating app / PiP while page remains visible (!document.hasFocus()) -> EXTERNAL_OVERLAY (VIOLATION)
  */
 export function classifyFocusLossEvent(
   input: FocusLossEventInput
@@ -650,6 +817,9 @@ export function classifyFocusLossEvent(
     keyboardOpen,
     msSinceKeyboardTransition,
     security,
+    msSinceLastInteraction = 0,
+    nativeScreenOff = false,
+    isInternalIframeReload = false,
   } = input;
 
   if (trigger === 'pip') {
@@ -668,6 +838,23 @@ export function classifyFocusLossEvent(
   }
 
   if (trigger === 'visibility_hidden' || trigger === 'pagehide') {
+    // Screen Off / Auto Sleep = ALLOW (never treat automatic screen timeout as cheating)
+    const isLikelyAutoScreenOff =
+      nativeScreenOff ||
+      (Number.isFinite(msSinceLastInteraction) &&
+        msSinceLastInteraction >= SCREEN_TIMEOUT_IDLE_MS);
+
+    if (isLikelyAutoScreenOff) {
+      return {
+        action: 'ALLOW',
+        violationType: null,
+        reason: nativeScreenOff
+          ? 'Automatic screen off reported by device lifecycle'
+          : 'Automatic screen timeout / idle sleep detected',
+        isScreenTimeout: true,
+      };
+    }
+
     if (security.detectTabSwitch || security.ultraSensitiveMode) {
       return {
         action: 'VIOLATION',
@@ -693,6 +880,21 @@ export function classifyFocusLossEvent(
   }
 
   if (trigger === 'focus_poll') {
+    if (isInternalIframeReload) {
+      return {
+        action: 'ALLOW',
+        violationType: null,
+        reason: 'Internal Google Form iframe reload in progress',
+      };
+    }
+    if (nativeScreenOff) {
+      return {
+        action: 'ALLOW',
+        violationType: null,
+        reason: 'Automatic screen off reported by device lifecycle',
+        isScreenTimeout: true,
+      };
+    }
     if (!documentVisible || documentHasFocus) {
       return {
         action: 'ALLOW',
@@ -716,6 +918,23 @@ export function classifyFocusLossEvent(
   }
 
   // trigger === 'blur'
+  if (isInternalIframeReload) {
+    return {
+      action: 'ALLOW',
+      violationType: null,
+      reason: 'Internal Google Form iframe reload in progress',
+    };
+  }
+
+  if (nativeScreenOff) {
+    return {
+      action: 'ALLOW',
+      violationType: null,
+      reason: 'Automatic screen off reported by device lifecycle',
+      isScreenTimeout: true,
+    };
+  }
+
   if (!documentVisible) {
     return {
       action: 'ALLOW',

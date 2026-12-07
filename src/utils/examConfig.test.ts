@@ -29,6 +29,8 @@ import {
   resolveActiveExamOverlay,
 } from './examMode';
 import {
+  IFRAME_LOAD_TIMEOUT_MS,
+  SCREEN_TIMEOUT_IDLE_MS,
   VIOLATION_LABELS,
   appendViolationRecord,
   classifyFocusLossEvent,
@@ -37,6 +39,7 @@ import {
   evaluateSecurityKeydown,
   evaluateViewportTransition,
   getEscalatingWarningContent,
+  getScreenTimeoutVerificationStatus,
   getViolationMetadata,
   getViolationStorageKey,
   hasAnyActiveSecurity,
@@ -44,6 +47,7 @@ import {
   isMobileDevice,
   isViolationTypeEnabled,
   parseViolationHistory,
+  shouldAllowFullscreenExitAfterScreenOff,
   shouldDebounceViolation,
   shouldLockExamOnViolation,
   shouldSuppressExitEvent,
@@ -1150,4 +1154,277 @@ test('WELCOME 5-second countdown sequence and Admin Login credentials (stansa / 
   assert.equal(verifyAdminCredentials('stansa', 'wrongpass'), false);
   assert.equal(verifyAdminCredentials('admin', 'stansajuara'), false);
   assert.equal(verifyAdminCredentials('', ''), false);
+});
+
+test('PATCH TEST MATRIX (TEST 1 - TEST 12): Zoom, Keyboard, Screen Timeout, Internal Form Reload, Split Screen, App Switch, External Overlay, Rotation', () => {
+  const androidBaseline = {
+    width: 390,
+    height: 844,
+    innerWidth: 390,
+    innerHeight: 844,
+    scale: 1,
+    devicePixelRatio: 3,
+    outerWidth: 390,
+    outerHeight: 844,
+    screenAvailWidth: 390,
+    screenAvailHeight: 844,
+  };
+
+  // TEST 1a: Mobile pinch zoom in (visualViewport.scale = 2.0 shrinks visual width 390 -> 195 while innerWidth stays 390) -> ALLOW
+  const pinchZoomIn = evaluateViewportTransition({
+    baseline: androidBaseline,
+    current: { ...androidBaseline, width: 195, height: 422, scale: 2.0 },
+    documentVisible: true,
+    documentHasFocus: true,
+    isMobile: true,
+    activeElementTag: 'IFRAME',
+    isContentEditable: false,
+    wasKeyboardOpen: false,
+    ultraSensitiveMode: true,
+  });
+  assert.equal(pinchZoomIn.action, 'ALLOW');
+  assert.equal(pinchZoomIn.reason, 'ZOOM_CHANGE');
+  assert.equal(pinchZoomIn.violationType, null);
+
+  // TEST 1b: Desktop browser zoom in (100% -> 150%, dpr 1 -> 1.5, innerWidth 1280 -> 853, outerWidth stays 1280) -> ALLOW
+  const desktopBaseline = {
+    width: 1280,
+    height: 800,
+    innerWidth: 1280,
+    innerHeight: 800,
+    scale: 1,
+    devicePixelRatio: 1,
+    outerWidth: 1280,
+    outerHeight: 860,
+  };
+  const desktopZoomIn = evaluateViewportTransition({
+    baseline: desktopBaseline,
+    current: {
+      ...desktopBaseline,
+      width: 853,
+      height: 533,
+      innerWidth: 853,
+      innerHeight: 533,
+      devicePixelRatio: 1.5,
+    },
+    documentVisible: true,
+    documentHasFocus: true,
+    isMobile: false,
+    activeElementTag: 'IFRAME',
+    isContentEditable: false,
+    wasKeyboardOpen: false,
+    ultraSensitiveMode: true,
+  });
+  assert.equal(desktopZoomIn.action, 'ALLOW');
+  assert.equal(desktopZoomIn.reason, 'ZOOM_CHANGE');
+  assert.equal(desktopZoomIn.violationType, null);
+
+  // TEST 2: Mobile pinch zoom out (scale 0.8 or returning 2.0 -> 1.0) -> ALLOW
+  const pinchZoomOut = evaluateViewportTransition({
+    baseline: { ...androidBaseline, width: 195, height: 422, scale: 2.0 },
+    current: { ...androidBaseline, width: 390, height: 844, scale: 1.0 },
+    documentVisible: true,
+    documentHasFocus: true,
+    isMobile: true,
+    activeElementTag: 'IFRAME',
+    isContentEditable: false,
+    wasKeyboardOpen: false,
+    ultraSensitiveMode: true,
+  });
+  assert.equal(pinchZoomOut.action, 'ALLOW');
+  assert.equal(pinchZoomOut.violationType, null);
+
+  // TEST 3: Android virtual keyboard open -> ALLOW
+  const keyboardOpen = evaluateViewportTransition({
+    baseline: androidBaseline,
+    current: { ...androidBaseline, height: 510, innerHeight: 510 },
+    documentVisible: true,
+    documentHasFocus: true,
+    isMobile: true,
+    activeElementTag: 'IFRAME',
+    isContentEditable: false,
+    wasKeyboardOpen: false,
+    ultraSensitiveMode: true,
+  });
+  assert.equal(keyboardOpen.action, 'ALLOW');
+  assert.equal(keyboardOpen.reason, 'KEYBOARD_OPEN');
+  assert.equal(keyboardOpen.violationType, null);
+
+  // TEST 4a: Automatic Screen Timeout (idle >= SCREEN_TIMEOUT_IDLE_MS on visibility_hidden) -> ALLOW, NO VIOLATION
+  const screenTimeoutIdle = classifyFocusLossEvent({
+    trigger: 'visibility_hidden',
+    documentVisible: false,
+    documentHasFocus: false,
+    isMobile: true,
+    activeElementTag: 'IFRAME',
+    isContentEditable: false,
+    keyboardOpen: false,
+    msSinceKeyboardTransition: 20_000,
+    msSinceLastInteraction: SCREEN_TIMEOUT_IDLE_MS + 1000,
+    security: DEFAULT_SECURITY_CONFIG,
+  });
+  assert.equal(screenTimeoutIdle.action, 'ALLOW');
+  assert.equal(screenTimeoutIdle.violationType, null);
+  assert.equal(screenTimeoutIdle.isScreenTimeout, true);
+
+  // TEST 4b: Native Android WebView screen-off signal -> ALLOW, NO VIOLATION, and suppresses screen-off fullscreen exit
+  const nativeScreenOff = classifyFocusLossEvent({
+    trigger: 'pagehide',
+    documentVisible: false,
+    documentHasFocus: false,
+    isMobile: true,
+    activeElementTag: 'BODY',
+    isContentEditable: false,
+    keyboardOpen: false,
+    msSinceKeyboardTransition: 500,
+    msSinceLastInteraction: 500,
+    nativeScreenOff: true,
+    security: DEFAULT_SECURITY_CONFIG,
+  });
+  assert.equal(nativeScreenOff.action, 'ALLOW');
+  assert.equal(nativeScreenOff.violationType, null);
+  assert.equal(nativeScreenOff.isScreenTimeout, true);
+  assert.equal(
+    shouldAllowFullscreenExitAfterScreenOff({
+      lastAllowedScreenOffAtMs: 100_000,
+      nowMs: 101_000,
+      documentVisible: false,
+    }),
+    true
+  );
+  // Active fullscreen exit while screen is ON and no screen-off occurred -> NOT allowed (remains VIOLATION)
+  assert.equal(
+    shouldAllowFullscreenExitAfterScreenOff({
+      lastAllowedScreenOffAtMs: 0,
+      nowMs: 101_000,
+      documentVisible: true,
+    }),
+    false
+  );
+
+  // TEST 5: Internal "MUAT ULANG FORM" iframe reload blur/poll -> ALLOW, NO VIOLATION
+  const reloadBlur = classifyFocusLossEvent({
+    trigger: 'blur',
+    documentVisible: true,
+    documentHasFocus: false,
+    isMobile: true,
+    activeElementTag: 'IFRAME',
+    isContentEditable: false,
+    keyboardOpen: false,
+    msSinceKeyboardTransition: 5000,
+    isInternalIframeReload: true,
+    security: DEFAULT_SECURITY_CONFIG,
+  });
+  assert.equal(reloadBlur.action, 'ALLOW');
+  assert.equal(reloadBlur.violationType, null);
+
+  // TEST 6: Split-screen (scale === 1, genuine horizontal width shrink) -> VIOLATION
+  const realSplitScreen = evaluateViewportTransition({
+    baseline: {
+      width: 844,
+      height: 390,
+      innerWidth: 844,
+      innerHeight: 390,
+      scale: 1,
+      devicePixelRatio: 3,
+      outerWidth: 844,
+      outerHeight: 390,
+    },
+    current: {
+      width: 410,
+      height: 390,
+      innerWidth: 410,
+      innerHeight: 390,
+      scale: 1,
+      devicePixelRatio: 3,
+      outerWidth: 410,
+      outerHeight: 390,
+    },
+    documentVisible: true,
+    documentHasFocus: true,
+    isMobile: true,
+    activeElementTag: 'BODY',
+    isContentEditable: false,
+    wasKeyboardOpen: false,
+    ultraSensitiveMode: true,
+  });
+  assert.equal(realSplitScreen.action, 'VIOLATION');
+  assert.equal(realSplitScreen.violationType, 'SPLIT_SCREEN');
+
+  // TEST 7: Active mobile app switch (recent user interaction) -> VIOLATION (APP_SWITCH)
+  const activeAppSwitch = classifyFocusLossEvent({
+    trigger: 'visibility_hidden',
+    documentVisible: false,
+    documentHasFocus: false,
+    isMobile: true,
+    activeElementTag: 'IFRAME',
+    isContentEditable: false,
+    keyboardOpen: false,
+    msSinceKeyboardTransition: 3000,
+    msSinceLastInteraction: 400,
+    security: DEFAULT_SECURITY_CONFIG,
+  });
+  assert.equal(activeAppSwitch.action, 'VIOLATION');
+  assert.equal(activeAppSwitch.violationType, 'APP_SWITCH');
+
+  // TEST 8: Active desktop tab switch / leave exam -> VIOLATION (TAB_SWITCH)
+  const activeLeaveExam = classifyFocusLossEvent({
+    trigger: 'pagehide',
+    documentVisible: false,
+    documentHasFocus: false,
+    isMobile: false,
+    activeElementTag: 'BODY',
+    isContentEditable: false,
+    keyboardOpen: false,
+    msSinceKeyboardTransition: 3000,
+    msSinceLastInteraction: 250,
+    security: DEFAULT_SECURITY_CONFIG,
+  });
+  assert.equal(activeLeaveExam.action, 'VIOLATION');
+  assert.equal(activeLeaveExam.violationType, 'TAB_SWITCH');
+
+  // TEST 9: External overlay while page remains visible (even after idle > 15s because screen is ON!) -> VIOLATION
+  const overlayWhileIdle = classifyFocusLossEvent({
+    trigger: 'blur',
+    documentVisible: true,
+    documentHasFocus: false,
+    isMobile: true,
+    activeElementTag: 'IFRAME',
+    isContentEditable: false,
+    keyboardOpen: false,
+    msSinceKeyboardTransition: 20_000,
+    msSinceLastInteraction: SCREEN_TIMEOUT_IDLE_MS + 5000,
+    security: DEFAULT_SECURITY_CONFIG,
+  });
+  assert.equal(overlayWhileIdle.action, 'VIOLATION');
+  assert.equal(overlayWhileIdle.violationType, 'EXTERNAL_OVERLAY');
+
+  // TEST 10 & 11: Google Form load timeout threshold & honest browser Screen Timeout verification status
+  assert.equal(IFRAME_LOAD_TIMEOUT_MS, 15_000);
+  const timeoutInfo = getScreenTimeoutVerificationStatus();
+  assert.equal(timeoutInfo.status, 'UNKNOWN');
+  assert.match(timeoutInfo.message, /tidak dapat diverifikasi/i);
+
+  // TEST 12: Portrait <-> Landscape rotation -> ORIENTATION_CHANGE (never misclassified as zoom or split-screen)
+  const rotateToLandscape = evaluateViewportTransition({
+    baseline: androidBaseline,
+    current: {
+      ...androidBaseline,
+      width: 844,
+      height: 390,
+      innerWidth: 844,
+      innerHeight: 390,
+      scale: 1,
+    },
+    documentVisible: true,
+    documentHasFocus: true,
+    isMobile: true,
+    activeElementTag: 'IFRAME',
+    isContentEditable: false,
+    wasKeyboardOpen: false,
+    ultraSensitiveMode: true,
+  });
+  assert.equal(rotateToLandscape.action, 'ALLOW');
+  assert.equal(rotateToLandscape.reason, 'ORIENTATION_CHANGE');
+  assert.equal(rotateToLandscape.violationType, null);
 });

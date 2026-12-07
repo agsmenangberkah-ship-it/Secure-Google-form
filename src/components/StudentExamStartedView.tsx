@@ -27,6 +27,8 @@ import {
   requestAppFullscreen,
 } from '../utils/examMode';
 import {
+  IFRAME_LOAD_TIMEOUT_MS,
+  INTERNAL_IFRAME_RELOAD_GRACE_MS,
   VIOLATION_LABELS,
   appendViolationRecord,
   getEscalatingWarningContent,
@@ -177,9 +179,11 @@ export function StudentExamStartedView({
     useState<ViolationType | null>(null);
 
   const [iframeState, setIframeState] = useState<
-    'loading' | 'loaded' | 'fallback'
+    'loading' | 'loaded' | 'timeout' | 'fallback'
   >('loading');
   const [iframeReloadKey, setIframeReloadKey] = useState<number>(0);
+  const [iframeReloadCount, setIframeReloadCount] = useState<number>(0);
+  const internalReloadGuardUntilRef = useRef<number>(0);
 
   const embedUrl = toGoogleFormEmbedUrl(config.googleFormUrl);
   const fullscreenSupported = isFullscreenSupported();
@@ -248,10 +252,21 @@ export function StudentExamStartedView({
     isExamStarted: true,
     isMobile,
     isLocked: isTerminated,
+    internalReloadGuardUntilRef,
     onViolation: handleViolation,
     onReturnFromLeave: handleReturnFromLeave,
     onFullscreenChange: handleFullscreenStateChange,
   });
+
+  // Google Form load timeout detector (no infinite auto-reload; surfaces manual MUAT ULANG FORM)
+  useEffect(() => {
+    if (isTerminated || iframeState !== 'loading') return;
+    const timeoutId = window.setTimeout(() => {
+      setIframeState((current) => (current === 'loading' ? 'timeout' : current));
+    }, IFRAME_LOAD_TIMEOUT_MS);
+
+    return () => window.clearTimeout(timeoutId);
+  }, [iframeState, iframeReloadKey, isTerminated]);
 
   // Lock outer viewport scrollbars while Exam Mode is mounted
   useEffect(() => {
@@ -325,7 +340,11 @@ export function StudentExamStartedView({
     }
   };
 
+  // Internal Google Form iframe reload ONLY: never reloads window, never resets timer/session/violations
   const handleRetryIframe = () => {
+    internalReloadGuardUntilRef.current =
+      Date.now() + INTERNAL_IFRAME_RELOAD_GRACE_MS;
+    setIframeReloadCount((count) => count + 1);
     setIframeState('loading');
     setIframeReloadKey((key) => key + 1);
   };
@@ -689,130 +708,145 @@ export function StudentExamStartedView({
       }`}
     >
       {/* Minimal Sticky Top Exam Header (compact for max Google Form area on HP & Desktop) */}
-      <header className="sticky top-0 z-30 flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-slate-200 bg-slate-900 px-3 py-2 text-white sm:px-5 sm:py-2.5">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <SchoolLogo
-            size="sm"
-            className="h-8 w-8 rounded-lg ring-0 sm:h-9 sm:w-9"
-          />
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="truncate text-xs font-extrabold tracking-normal text-white sm:text-sm">
-                {SCHOOL_INFO.appName}
-              </span>
-              <span
-                className="hidden text-slate-500 sm:inline"
-                aria-hidden="true"
-              >
-                ·
-              </span>
-              <h1 className="hidden truncate text-xs font-bold text-amber-300 sm:block sm:text-sm">
-                {config.examName}
-              </h1>
-            </div>
-            <div className="flex flex-wrap items-center gap-x-2 text-[11px] text-slate-300 sm:text-xs">
-              <span className="font-semibold text-amber-300 sm:hidden">
-                {config.examName}
-              </span>
-              <span className="text-slate-500 sm:hidden" aria-hidden="true">
-                ·
-              </span>
-              <span className="max-w-[130px] truncate sm:max-w-none">
-                Nama:{' '}
-                <strong className="font-semibold text-white">
-                  {session.studentName}
-                </strong>
-              </span>
-              <span
-                className="hidden text-slate-500 sm:inline"
-                aria-hidden="true"
-              >
-                ·
-              </span>
-              <span className="hidden tabular-nums sm:inline">
-                NIS:{' '}
-                <strong className="font-mono font-semibold text-white">
-                  {session.studentId}
-                </strong>
-              </span>
-              <span className="text-slate-500" aria-hidden="true">
-                ·
-              </span>
-              <span>
-                Kelas:{' '}
-                <strong className="font-semibold text-white">
-                  {session.studentClass}
-                </strong>
-              </span>
+      <header className="sticky top-0 z-30 flex w-full max-w-full shrink-0 flex-col gap-1.5 border-b border-slate-800 bg-slate-900 px-2.5 py-2 text-white sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-x-3 sm:gap-y-1.5 sm:px-5 sm:py-2.5">
+        {/* Row 1 on Mobile (Left block on Desktop): Logo + Exam/Student Info + Mobile Timer */}
+        <div className="flex min-w-0 w-full items-center justify-between gap-2 sm:w-auto sm:flex-1 sm:justify-start">
+          <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-2.5">
+            <SchoolLogo
+              size="sm"
+              className="h-7 w-7 shrink-0 rounded-lg ring-0 sm:h-9 sm:w-9"
+            />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 sm:gap-2">
+                <span className="shrink-0 text-xs font-extrabold tracking-normal text-white sm:text-sm">
+                  {SCHOOL_INFO.appName}
+                </span>
+                <span className="text-slate-500" aria-hidden="true">
+                  ·
+                </span>
+                <h1 className="truncate text-[11px] font-bold text-amber-300 sm:text-sm">
+                  {config.examName}
+                </h1>
+              </div>
+              <div className="flex items-center gap-x-1.5 text-[11px] text-slate-300 sm:gap-x-2 sm:text-xs">
+                <span className="truncate">
+                  <span className="hidden sm:inline">Nama: </span>
+                  <strong className="font-semibold text-white">
+                    {session.studentName}
+                  </strong>
+                </span>
+                <span
+                  className="hidden text-slate-500 sm:inline"
+                  aria-hidden="true"
+                >
+                  ·
+                </span>
+                <span className="hidden shrink-0 tabular-nums sm:inline">
+                  NIS:{' '}
+                  <strong className="font-mono font-semibold text-white">
+                    {session.studentId}
+                  </strong>
+                </span>
+                <span className="shrink-0 text-slate-500" aria-hidden="true">
+                  ·
+                </span>
+                <span className="shrink-0">
+                  <span className="hidden sm:inline">Kelas: </span>
+                  <strong className="font-semibold text-white">
+                    {session.studentClass}
+                  </strong>
+                </span>
+              </div>
             </div>
           </div>
-        </div>
 
-        <div className="flex shrink-0 flex-wrap items-center gap-2 sm:gap-3">
-          {secureModeActive && (
-            <span
-              data-testid="security-mode-badge"
-              className="inline-flex items-center gap-1 text-[11px] font-bold tracking-wider text-amber-300 whitespace-nowrap"
-            >
-              <Lock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              {isMobile
-                ? 'MODE UJIAN KETAT'
-                : effectiveSecurity.ultraSensitiveMode
-                  ? 'ULTRA SENSITIVE'
-                  : 'SECURE MODE'}
-            </span>
-          )}
-
+          {/* Timer on Mobile Top-Right for instant visibility without crowding action row */}
           {effectiveSecurity.timer && (
             <span
-              data-testid="exam-timer"
+              data-testid="exam-timer-mobile"
               data-timer-status={timer.status}
-              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-mono text-xs font-extrabold tracking-tight tabular-nums sm:text-sm whitespace-nowrap ${getTimerBadgeClasses(timer.status)}`}
+              className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 font-mono text-xs font-extrabold tracking-tight tabular-nums whitespace-nowrap sm:hidden ${getTimerBadgeClasses(timer.status)}`}
             >
-              <Clock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />
               {timer.formattedTime}
             </span>
           )}
+        </div>
 
-          {isFullscreen && (
-            <span className="hidden items-center gap-1 text-[11px] font-bold tracking-wider text-emerald-300 md:inline-flex whitespace-nowrap">
-              <Maximize className="h-3.5 w-3.5" aria-hidden="true" />
-              FULLSCREEN
-            </span>
-          )}
+        {/* Row 2 on Mobile (Right block on Desktop): Security Status + Reload Form + Fullscreen */}
+        <div className="flex w-full flex-wrap items-center justify-between gap-x-2 gap-y-1.5 border-t border-slate-800/90 pt-1.5 sm:w-auto sm:shrink-0 sm:justify-end sm:gap-3 sm:border-t-0 sm:pt-0">
+          <div className="flex items-center gap-2 sm:gap-3">
+            {secureModeActive && (
+              <span
+                data-testid="security-mode-badge"
+                className="inline-flex items-center gap-1 text-[10px] font-bold tracking-wider text-amber-300 whitespace-nowrap sm:text-[11px]"
+              >
+                <Lock className="h-3 w-3 shrink-0 sm:h-3.5 sm:w-3.5" aria-hidden="true" />
+                <span className="sm:hidden">KETAT</span>
+                <span className="hidden sm:inline">
+                  {isMobile
+                    ? 'MODE UJIAN KETAT'
+                    : effectiveSecurity.ultraSensitiveMode
+                      ? 'ULTRA SENSITIVE'
+                      : 'SECURE MODE'}
+                </span>
+              </span>
+            )}
 
-          {secureModeActive && (
-            <span
-              data-testid="violation-counter"
-              className="text-[11px] font-semibold text-slate-200 tabular-nums sm:text-xs whitespace-nowrap"
-            >
-              Pelanggaran:{' '}
-              <strong className="font-bold text-white">
-                {violationCount} / {config.maxViolations}
-              </strong>
-            </span>
-          )}
+            {effectiveSecurity.timer && (
+              <span
+                data-testid="exam-timer"
+                data-timer-status={timer.status}
+                className={`hidden items-center gap-1.5 rounded-md px-2.5 py-1 font-mono text-xs font-extrabold tracking-tight tabular-nums whitespace-nowrap sm:inline-flex sm:text-sm ${getTimerBadgeClasses(timer.status)}`}
+              >
+                <Clock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                {timer.formattedTime}
+              </span>
+            )}
 
-          {iframeState !== 'fallback' && (
+            {isFullscreen && (
+              <span className="hidden items-center gap-1 text-[11px] font-bold tracking-wider text-emerald-300 md:inline-flex whitespace-nowrap">
+                <Maximize className="h-3.5 w-3.5" aria-hidden="true" />
+                FULLSCREEN
+              </span>
+            )}
+
+            {secureModeActive && (
+              <span
+                data-testid="violation-counter"
+                className="text-[11px] font-semibold text-slate-200 tabular-nums whitespace-nowrap sm:text-xs"
+              >
+                <span className="sm:hidden">Pel: </span>
+                <span className="hidden sm:inline">Pelanggaran: </span>
+                <strong className="font-bold text-white">
+                  {violationCount} / {config.maxViolations}
+                </strong>
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
             <button
               type="button"
-              onClick={() => setIframeState('fallback')}
-              className="hidden rounded-md px-2 py-1 text-[11px] font-semibold text-slate-300 transition-colors hover:bg-slate-800 hover:text-white lg:inline-block whitespace-nowrap"
+              data-testid="reload-form-button"
+              onClick={handleRetryIframe}
+              className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-blue-400/50 bg-blue-600/25 px-2.5 py-1 text-[11px] font-extrabold text-white transition-colors hover:bg-blue-600/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400 sm:min-h-[34px] sm:gap-1.5 sm:px-3 sm:py-1.5 sm:text-xs whitespace-nowrap"
             >
-              Formulir tidak tampil?
+              <RefreshCw className="h-3 w-3 shrink-0 sm:h-3.5 sm:w-3.5" aria-hidden="true" />
+              MUAT ULANG FORM
             </button>
-          )}
 
-          {effectiveSecurity.fullscreen && !isFullscreen && (
-            <button
-              type="button"
-              onClick={handleRequestFullscreen}
-              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-blue-600 px-2.5 py-1.5 text-[11px] font-bold text-white transition-colors hover:bg-blue-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400 sm:px-3 sm:text-xs whitespace-nowrap"
-            >
-              <Maximize className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              LAYAR PENUH
-            </button>
-          )}
+            {effectiveSecurity.fullscreen && !isFullscreen && (
+              <button
+                type="button"
+                onClick={handleRequestFullscreen}
+                className="inline-flex min-h-[32px] items-center gap-1 rounded-lg bg-blue-600 px-2 py-1 text-[11px] font-bold text-white transition-colors hover:bg-blue-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400 sm:min-h-[34px] sm:gap-1.5 sm:px-3 sm:py-1.5 sm:text-xs whitespace-nowrap"
+              >
+                <Maximize className="h-3 w-3 shrink-0 sm:h-3.5 sm:w-3.5" aria-hidden="true" />
+                LAYAR PENUH
+              </button>
+            )}
+          </div>
         </div>
       </header>
 
@@ -821,29 +855,39 @@ export function StudentExamStartedView({
         {iframeState === 'fallback' ? (
           <div
             role="alert"
+            data-testid="iframe-fallback-view"
             className="flex h-full w-full flex-col items-center justify-center px-6 text-center"
           >
             <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-amber-50 text-amber-700">
               <AlertTriangle className="h-7 w-7" aria-hidden="true" />
             </div>
             <h2 className="mt-5 text-lg font-extrabold tracking-normal text-slate-950 sm:text-xl">
-              FORM UJIAN TIDAK DAPAT DITAMPILKAN
+              FORM BELUM TAMPIL
             </h2>
             <p className="mt-2.5 max-w-md text-sm leading-relaxed text-slate-600">
-              Google Form tidak mengizinkan formulir ditampilkan langsung di
-              dalam halaman ini.
+              Google Form gagal dimuat atau membutuhkan akses login akun Google.
+              Jangan keluar dari halaman STANSA.
             </p>
-            <p className="mt-1 text-sm font-semibold text-slate-800">
-              Silakan hubungi panitia/guru.
+            <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-600 sm:text-sm">
+              Silakan tekan tombol <strong>MUAT ULANG FORM</strong> di bawah.
+              Jika formulir meminta login/email sekolah, masuk langsung pada
+              tampilan formulir atau hubungi pengawas.
             </p>
             <button
               type="button"
+              data-testid="fallback-reload-form-button"
               onClick={handleRetryIframe}
               className="mt-6 inline-flex min-h-[48px] items-center justify-center gap-2 rounded-xl bg-blue-700 px-6 py-2.5 text-sm font-bold text-white transition-colors hover:bg-blue-800 whitespace-nowrap"
             >
               <RefreshCw className="h-4 w-4" aria-hidden="true" />
-              COBA LAGI
+              MUAT ULANG FORM
             </button>
+            {iframeReloadCount > 0 && (
+              <p className="mt-3 text-xs text-slate-500">
+                Muat ulang form ({iframeReloadCount}x) · Timer &amp; sesi ujian
+                tetap berjalan aman.
+              </p>
+            )}
           </div>
         ) : (
           <>
@@ -851,6 +895,7 @@ export function StudentExamStartedView({
               <div
                 role="status"
                 aria-live="polite"
+                data-testid="iframe-loading-overlay"
                 className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-white/95 px-6 text-center"
               >
                 <Loader2
@@ -858,13 +903,59 @@ export function StudentExamStartedView({
                   aria-hidden="true"
                 />
                 <p className="text-sm font-bold text-slate-800">
-                  Memuat formulir ujian...
+                  Google Form sedang dimuat...
                 </p>
+                <p className="max-w-sm text-xs leading-relaxed text-slate-500">
+                  Jika Google Form meminta login akun Google atau email, silakan
+                  login langsung di dalam formulir tanpa keluar dari STANSA.
+                </p>
+              </div>
+            )}
+
+            {iframeState === 'timeout' && (
+              <div
+                role="alert"
+                data-testid="iframe-timeout-overlay"
+                className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-white/95 px-6 text-center"
+              >
+                <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-amber-50 text-amber-700">
+                  <AlertTriangle className="h-7 w-7" aria-hidden="true" />
+                </div>
+                <h2 className="mt-4 text-lg font-extrabold tracking-normal text-slate-950 sm:text-xl">
+                  FORM BELUM TAMPIL
+                </h2>
+                <p className="mt-2 max-w-md text-sm leading-relaxed text-slate-600">
+                  Koneksi atau Google Form membutuhkan waktu lebih lama.
+                </p>
+                <p className="mt-1 text-sm font-semibold text-slate-800">
+                  Silakan tekan MUAT ULANG FORM.
+                </p>
+                <p className="mt-2 max-w-md text-xs leading-relaxed text-slate-500">
+                  Catatan: Jika formulir meminta login akun Google atau email,
+                  masuk langsung di dalam formulir tanpa keluar dari STANSA.
+                </p>
+                <button
+                  type="button"
+                  data-testid="timeout-reload-form-button"
+                  onClick={handleRetryIframe}
+                  className="mt-5 inline-flex min-h-[48px] items-center justify-center gap-2 rounded-xl bg-blue-700 px-6 py-2.5 text-sm font-bold text-white transition-colors hover:bg-blue-800 whitespace-nowrap"
+                >
+                  <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                  MUAT ULANG FORM
+                </button>
+                {iframeReloadCount > 0 && (
+                  <p className="mt-3 text-xs text-slate-500">
+                    Muat ulang form ({iframeReloadCount}x) · Timer &amp; sesi
+                    ujian tetap aman.
+                  </p>
+                )}
               </div>
             )}
 
             <iframe
               key={iframeReloadKey}
+              data-testid="exam-form-iframe"
+              data-reload-key={String(iframeReloadKey)}
               src={embedUrl}
               title="Form Ujian"
               allow="fullscreen"
