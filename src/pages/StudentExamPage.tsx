@@ -33,6 +33,7 @@ import {
   getScreenTimeoutVerificationStatus,
   loadViolationHistory,
 } from '../utils/examSecurity';
+import { primeSecurityAudio } from '../utils/securityAlert';
 import {
   initializeOrLoadExamTimer,
   isPersistedExamExpired,
@@ -193,6 +194,9 @@ export function StudentExamPage({ encodedConfig }: StudentExamPageProps) {
 
     const session = createStudentSession(config.examId, entryInput);
     saveStudentSession(session);
+
+    // Prime Web Audio safely inside the user click gesture (autoplay-policy compliant)
+    primeSecurityAudio();
 
     // Initialize timestamp-based exam timer ONLY when student clicks MULAI UJIAN
     initializeOrLoadExamTimer(config.examId, config.durationMinutes, Date.now());

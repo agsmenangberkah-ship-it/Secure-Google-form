@@ -11,6 +11,7 @@ import {
   VIOLATION_DEBOUNCE_MS,
   classifyFocusLossEvent,
   evaluateIncidentCorrelation,
+  evaluateNavigationTarget,
   evaluateSecurityKeydown,
   evaluateViewportTransition,
   hasAnyActiveSecurity,
@@ -22,6 +23,7 @@ import {
   type ViolationType,
   type ViewportDimensions,
 } from '../utils/examSecurity';
+import { primeSecurityAudio } from '../utils/securityAlert';
 
 // Google Form is cross-origin.
 // Parent page cannot access or modify the iframe DOM.
@@ -127,6 +129,7 @@ export function useExamSecurity({
   const lastUserInteractionAtRef = useRef<number>(Date.now());
   const nativeScreenOffRef = useRef<boolean>(false);
   const lastAllowedScreenOffAtRef = useRef<number>(0);
+  const audioPrimedRef = useRef<boolean>(false);
   const baselineViewportRef = useRef<ViewportDimensions | null>(null);
   const hadWindowFocusRef = useRef<boolean>(true);
 
@@ -217,6 +220,13 @@ export function useExamSecurity({
 
     const markUserInteraction = () => {
       lastUserInteractionAtRef.current = Date.now();
+    };
+
+    const markUserGestureAndPrimeAudio = () => {
+      lastUserInteractionAtRef.current = Date.now();
+      if (!audioPrimedRef.current) {
+        audioPrimedRef.current = primeSecurityAudio();
+      }
     };
 
     const handleNativeScreenOff = () => {
@@ -646,17 +656,94 @@ export function useExamSecurity({
       }
     };
 
-    // Passive user-activity & optional Android WebView/Capacitor screen-state listeners
-    window.addEventListener('pointerdown', markUserInteraction, { passive: true });
+    // External navigation interception (parent links, window.open popups, and optional native Android WebView bridge).
+    // Strictly obeys Same-Origin Policy: NEVER accesses iframe.contentWindow.document and NEVER overlays the iframe.
+    const handleExternalLinkClick = (event: MouseEvent) => {
+      if (!isExamStarted || isLocked || !focusMonitorEnabled) return;
+      const target = event.target as HTMLElement | null;
+      const anchor = target?.closest?.('a[href]') as HTMLAnchorElement | null;
+      if (!anchor) return;
+      const href = anchor.getAttribute('href');
+      const decision = evaluateNavigationTarget(href, window.location.origin);
+      if (!decision.allowed) {
+        event.preventDefault();
+        event.stopPropagation();
+        logSecurityDebug('Event: EXTERNAL_NAVIGATION (anchor blocked)', href);
+        registerViolation({
+          type: 'EXTERNAL_NAVIGATION',
+          reason: decision.reason,
+        });
+      }
+    };
+
+    const handleNativeExternalNavigation = (event: Event) => {
+      if (!isExamStarted || isLocked || !focusMonitorEnabled) return;
+      const detail = (
+        event as CustomEvent<{ url?: string; reason?: string; blocked?: boolean }>
+      ).detail;
+      const url = detail?.url;
+      const decision = url
+        ? evaluateNavigationTarget(url, window.location.origin)
+        : {
+            allowed: false,
+            reason:
+              detail?.reason ??
+              'External navigation or account switch intercepted by device WebView',
+          };
+
+      if (!decision.allowed || detail?.blocked) {
+        logSecurityDebug('Event: EXTERNAL_NAVIGATION (native WebView)', detail);
+        registerViolation({
+          type: 'EXTERNAL_NAVIGATION',
+          reason: detail?.reason ?? decision.reason,
+        });
+      }
+    };
+
+    const originalWindowOpen = window.open;
+    let windowOpenGuarded = false;
+    if (focusMonitorEnabled && typeof originalWindowOpen === 'function') {
+      try {
+        window.open = ((
+          url?: string | URL,
+          target?: string,
+          features?: string
+        ) => {
+          const decision = evaluateNavigationTarget(url, window.location.origin);
+          if (!decision.allowed) {
+            logSecurityDebug('Event: EXTERNAL_NAVIGATION (window.open blocked)', url);
+            registerViolation({
+              type: 'EXTERNAL_NAVIGATION',
+              reason: decision.reason,
+            });
+            return null;
+          }
+          return originalWindowOpen.call(window, url, target, features);
+        }) as typeof window.open;
+        windowOpenGuarded = true;
+      } catch {
+        // Ignore read-only window.open environments safely
+      }
+    }
+
+    // Passive user-activity, autoplay-safe audio priming & optional Android WebView/Capacitor listeners
+    window.addEventListener('pointerdown', markUserGestureAndPrimeAudio, { passive: true });
     window.addEventListener('pointermove', markUserInteraction, { passive: true });
-    window.addEventListener('touchstart', markUserInteraction, { passive: true });
+    window.addEventListener('touchstart', markUserGestureAndPrimeAudio, { passive: true });
     window.addEventListener('touchmove', markUserInteraction, { passive: true });
-    window.addEventListener('mousedown', markUserInteraction, { passive: true });
-    window.addEventListener('keydown', markUserInteraction, { passive: true });
+    window.addEventListener('mousedown', markUserGestureAndPrimeAudio, { passive: true });
+    window.addEventListener('keydown', markUserGestureAndPrimeAudio, { passive: true });
     window.addEventListener('wheel', markUserInteraction, { passive: true });
     window.addEventListener('scroll', markUserInteraction, { passive: true });
     window.addEventListener('stansa:screen-off', handleNativeScreenOff);
     window.addEventListener('stansa:screen-on', handleNativeScreenOn);
+    window.addEventListener(
+      'stansa:external-navigation',
+      handleNativeExternalNavigation
+    );
+    if (focusMonitorEnabled) {
+      document.addEventListener('click', handleExternalLinkClick, true);
+    }
 
     // Attach listeners once (strictly using merged Global Security Policy config)
     if (activeSecurityConfig.blockCopy) {
@@ -754,16 +841,30 @@ export function useExamSecurity({
         window.clearInterval(focusPollInterval);
         focusPollInterval = null;
       }
-      window.removeEventListener('pointerdown', markUserInteraction);
+      if (windowOpenGuarded) {
+        try {
+          window.open = originalWindowOpen;
+        } catch {
+          // Ignore restore failure
+        }
+      }
+      window.removeEventListener('pointerdown', markUserGestureAndPrimeAudio);
       window.removeEventListener('pointermove', markUserInteraction);
-      window.removeEventListener('touchstart', markUserInteraction);
+      window.removeEventListener('touchstart', markUserGestureAndPrimeAudio);
       window.removeEventListener('touchmove', markUserInteraction);
-      window.removeEventListener('mousedown', markUserInteraction);
-      window.removeEventListener('keydown', markUserInteraction);
+      window.removeEventListener('mousedown', markUserGestureAndPrimeAudio);
+      window.removeEventListener('keydown', markUserGestureAndPrimeAudio);
       window.removeEventListener('wheel', markUserInteraction);
       window.removeEventListener('scroll', markUserInteraction);
       window.removeEventListener('stansa:screen-off', handleNativeScreenOff);
       window.removeEventListener('stansa:screen-on', handleNativeScreenOn);
+      window.removeEventListener(
+        'stansa:external-navigation',
+        handleNativeExternalNavigation
+      );
+      if (focusMonitorEnabled) {
+        document.removeEventListener('click', handleExternalLinkClick, true);
+      }
       if (activeSecurityConfig.blockCopy) {
         document.removeEventListener('copy', handleCopy, true);
       }

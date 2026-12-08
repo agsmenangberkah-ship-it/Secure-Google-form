@@ -36,6 +36,7 @@ import {
   classifyFocusLossEvent,
   createEmptyViolationHistory,
   evaluateIncidentCorrelation,
+  evaluateNavigationTarget,
   evaluateSecurityKeydown,
   evaluateViewportTransition,
   getEscalatingWarningContent,
@@ -53,6 +54,13 @@ import {
   shouldSuppressExitEvent,
   type IncidentCorrelationState,
 } from './examSecurity';
+import {
+  SECURITY_ALERT_COOLDOWN_MS,
+  WARNING_VIBRATION_PATTERN,
+  evaluateSecurityAlertCooldown,
+  triggerSecurityWarning,
+  type SecurityAlertState,
+} from './securityAlert';
 import { createStudentSession, parseStudentSession } from './studentSession';
 import {
   canShowExitButton,
@@ -1427,4 +1435,159 @@ test('PATCH TEST MATRIX (TEST 1 - TEST 12): Zoom, Keyboard, Screen Timeout, Inte
   assert.equal(rotateToLandscape.action, 'ALLOW');
   assert.equal(rotateToLandscape.reason, 'ORIENTATION_CHANGE');
   assert.equal(rotateToLandscape.violationType, null);
+});
+
+test('SECURITY WARNING PATCH (TEST 1 - TEST 8): External Navigation/Account Switch, Centralized Sound+Vibration+Deduplication, Zero False Positives', () => {
+  const origin = 'https://stansa.smpn1tjssmd.sch.id';
+
+  // TEST 1: Account switch navigation (e.g. accounts.google.com/AccountChooser) -> BLOCKED & EXTERNAL_NAVIGATION warning
+  const accountSwitchNav = evaluateNavigationTarget(
+    'https://accounts.google.com/AccountChooser?continue=https://docs.google.com/forms',
+    origin
+  );
+  assert.equal(accountSwitchNav.allowed, false);
+  assert.equal(isViolationTypeEnabled('EXTERNAL_NAVIGATION', DEFAULT_SECURITY_CONFIG), true);
+  assert.equal(isExitViolationType('EXTERNAL_NAVIGATION'), true);
+  assert.deepEqual(getViolationMetadata('EXTERNAL_NAVIGATION'), {
+    source: 'browser_signal',
+    severity: 'high',
+  });
+  const extWarning = getEscalatingWarningContent({
+    violationCount: 1,
+    maxViolations: 3,
+    violationType: 'EXTERNAL_NAVIGATION',
+  });
+  assert.equal(extWarning.title, 'PERINGATAN KEAMANAN');
+  assert.equal(extWarning.primaryMessage, 'AKSES EKSTERNAL TERDETEKSI');
+
+  // TEST 2: External links & external intents -> BLOCKED; STANSA origin & Google Form viewform -> ALLOWED
+  assert.equal(evaluateNavigationTarget('https://www.google.com/search?q=jawaban', origin).allowed, false);
+  assert.equal(evaluateNavigationTarget('intent://browser#Intent;end', origin).allowed, false);
+  assert.equal(evaluateNavigationTarget('mailto:someone@example.com', origin).allowed, false);
+  assert.equal(evaluateNavigationTarget(`${origin}/exam/abc123`, origin).allowed, true);
+  assert.equal(
+    evaluateNavigationTarget('https://docs.google.com/forms/d/e/1FAIpQLSeDemo/viewform?embedded=true', origin).allowed,
+    true
+  );
+
+  // Centralized triggerSecurityWarning: 1 incident -> 1 sound + 1 short vibration + 1 visual warning, deduplicated within cooldown
+  assert.deepEqual(WARNING_VIBRATION_PATTERN, [200, 100, 200]);
+  let soundCalls = 0;
+  let vibrateCalls = 0;
+  let visualCalls = 0;
+  let alertState: SecurityAlertState = { lastAlertAtMs: 0, alertCount: 0 };
+
+  const first = triggerSecurityWarning({
+    alertState,
+    nowMs: 10_000,
+    playSound: () => {
+      soundCalls += 1;
+      return true;
+    },
+    vibrate: () => {
+      vibrateCalls += 1;
+      return true;
+    },
+    showVisualWarning: () => {
+      visualCalls += 1;
+    },
+  });
+  alertState = first.nextState;
+  assert.equal(first.triggered, true);
+  assert.equal(soundCalls, 1);
+  assert.equal(vibrateCalls, 1);
+  assert.equal(visualCalls, 1);
+
+  // Burst event 300ms later (e.g. compound blur + hidden + pagehide) -> suppressed (NO stacked beep/vibration)
+  const duplicate = triggerSecurityWarning({
+    alertState,
+    nowMs: 10_300,
+    playSound: () => {
+      soundCalls += 1;
+      return true;
+    },
+    vibrate: () => {
+      vibrateCalls += 1;
+      return true;
+    },
+    showVisualWarning: () => {
+      visualCalls += 1;
+    },
+  });
+  alertState = duplicate.nextState;
+  assert.equal(duplicate.triggered, false);
+  assert.equal(soundCalls, 1);
+  assert.equal(vibrateCalls, 1);
+  assert.equal(visualCalls, 1);
+
+  // Distinct incident after cooldown -> allowed cleanly
+  const cooldownCheck = evaluateSecurityAlertCooldown(
+    alertState,
+    10_000 + SECURITY_ALERT_COOLDOWN_MS
+  );
+  assert.equal(cooldownCheck.allowAlert, true);
+  assert.equal(cooldownCheck.nextState.alertCount, 2);
+
+  // TEST 3 & 4: App switch & split-screen still trigger VIOLATION (which feeds centralized alert)
+  assert.equal(
+    classifyFocusLossEvent({
+      trigger: 'visibility_hidden',
+      documentVisible: false,
+      documentHasFocus: false,
+      isMobile: true,
+      activeElementTag: 'IFRAME',
+      isContentEditable: false,
+      keyboardOpen: false,
+      msSinceKeyboardTransition: 4000,
+      msSinceLastInteraction: 300,
+      security: DEFAULT_SECURITY_CONFIG,
+    }).action,
+    'VIOLATION'
+  );
+
+  // TEST 5, 6, 7, 8: Zoom, Keyboard, Screen Timeout, Internal Form Reload -> ALLOW (never invoke centralized alert)
+  assert.equal(
+    evaluateViewportTransition({
+      baseline: { width: 360, height: 780, innerWidth: 360, innerHeight: 780, scale: 1 },
+      current: { width: 180, height: 390, innerWidth: 360, innerHeight: 780, scale: 2 },
+      documentVisible: true,
+      documentHasFocus: true,
+      isMobile: true,
+      activeElementTag: 'IFRAME',
+      isContentEditable: false,
+      wasKeyboardOpen: false,
+      ultraSensitiveMode: true,
+    }).action,
+    'ALLOW'
+  );
+  assert.equal(
+    classifyFocusLossEvent({
+      trigger: 'visibility_hidden',
+      documentVisible: false,
+      documentHasFocus: false,
+      isMobile: true,
+      activeElementTag: 'IFRAME',
+      isContentEditable: false,
+      keyboardOpen: false,
+      msSinceKeyboardTransition: 20_000,
+      msSinceLastInteraction: SCREEN_TIMEOUT_IDLE_MS + 2000,
+      security: DEFAULT_SECURITY_CONFIG,
+    }).action,
+    'ALLOW'
+  );
+  assert.equal(
+    classifyFocusLossEvent({
+      trigger: 'blur',
+      documentVisible: true,
+      documentHasFocus: false,
+      isMobile: true,
+      activeElementTag: 'IFRAME',
+      isContentEditable: false,
+      keyboardOpen: false,
+      msSinceKeyboardTransition: 5000,
+      isInternalIframeReload: true,
+      security: DEFAULT_SECURITY_CONFIG,
+    }).action,
+    'ALLOW'
+  );
 });

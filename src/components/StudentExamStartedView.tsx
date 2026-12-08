@@ -47,6 +47,10 @@ import {
   resolveExamControlStatus,
   type TimerVisualStatus,
 } from '../utils/examTimer';
+import {
+  triggerSecurityWarning,
+  type SecurityAlertState,
+} from '../utils/securityAlert';
 import type { StudentExamSession } from '../utils/studentSession';
 
 // Admin access is intentionally separated from the student exam interface.
@@ -183,12 +187,20 @@ export function StudentExamStartedView({
   >('loading');
   const [iframeReloadKey, setIframeReloadKey] = useState<number>(0);
   const [iframeReloadCount, setIframeReloadCount] = useState<number>(0);
+  const [alertCount, setAlertCount] = useState<number>(0);
   const internalReloadGuardUntilRef = useRef<number>(0);
+  const securityAlertStateRef = useRef<SecurityAlertState>({
+    lastAlertAtMs: 0,
+    alertCount: 0,
+  });
 
   const embedUrl = toGoogleFormEmbedUrl(config.googleFormUrl);
   const fullscreenSupported = isFullscreenSupported();
   const secureModeActive = hasAnyActiveSecurity(effectiveSecurity);
 
+  // Centralized Security Warning Coordinator:
+  // Triggered ONLY by valid, deduplicated security incidents (NEVER by zoom, keyboard,
+  // screen timeout/auto sleep, normal input, or MUAT ULANG FORM).
   const handleViolation = useCallback(
     ({ type, reason }: ViolationEventInput) => {
       if (isTerminatedRef.current) return;
@@ -215,7 +227,24 @@ export function StudentExamStartedView({
       saveViolationHistory(config.examId, next);
       setViolationHistory(next);
 
-      if (shouldLock) {
+      // Single centralized alert call: cooldown deduplication + warning sound + short vibration + visual warning
+      const alertResult = triggerSecurityWarning({
+        alertState: securityAlertStateRef.current,
+        showVisualWarning: () => {
+          if (shouldLock) {
+            setActiveViolationType(null);
+            setFullscreenFailed(false);
+            setBackNavigationWarning(false);
+          } else {
+            setActiveViolationType(type);
+          }
+        },
+      });
+
+      securityAlertStateRef.current = alertResult.nextState;
+      if (alertResult.triggered) {
+        setAlertCount(alertResult.nextState.alertCount);
+      } else if (shouldLock) {
         setActiveViolationType(null);
         setFullscreenFailed(false);
         setBackNavigationWarning(false);
@@ -703,6 +732,7 @@ export function StudentExamStartedView({
       data-ultra-sensitive={effectiveSecurity.ultraSensitiveMode ? 'true' : 'false'}
       data-fullscreen={isFullscreen ? 'true' : 'false'}
       data-violation-count={String(violationCount)}
+      data-alert-count={String(alertCount)}
       className={`exam-mode fixed inset-0 z-20 flex flex-col bg-white text-slate-900 ${
         effectiveSecurity.blockSelection ? 'exam-security-wrapper' : ''
       }`}

@@ -20,6 +20,7 @@ export type ViolationType =
   | 'TAB_SWITCH'
   | 'WINDOW_BLUR'
   | 'EXTERNAL_OVERLAY'
+  | 'EXTERNAL_NAVIGATION'
   | 'SPLIT_SCREEN'
   | 'FULLSCREEN_EXIT'
   | 'COPY'
@@ -109,6 +110,7 @@ export const EXIT_VIOLATION_TYPES: readonly ViolationType[] = [
   'TAB_SWITCH',
   'WINDOW_BLUR',
   'EXTERNAL_OVERLAY',
+  'EXTERNAL_NAVIGATION',
   'SPLIT_SCREEN',
   'FULLSCREEN_EXIT',
 ];
@@ -118,6 +120,7 @@ export const VALID_VIOLATION_TYPES: readonly ViolationType[] = [
   'TAB_SWITCH',
   'WINDOW_BLUR',
   'EXTERNAL_OVERLAY',
+  'EXTERNAL_NAVIGATION',
   'SPLIT_SCREEN',
   'FULLSCREEN_EXIT',
   'COPY',
@@ -134,6 +137,7 @@ export const VIOLATION_LABELS: Record<ViolationType, string> = {
   TAB_SWITCH: 'PINDAH TAB (TAB_SWITCH)',
   WINDOW_BLUR: 'KELUAR JENDELA UJIAN (WINDOW_BLUR)',
   EXTERNAL_OVERLAY: 'OVERLAY / AKTIVITAS LUAR TERDETEKSI (EXTERNAL_OVERLAY)',
+  EXTERNAL_NAVIGATION: 'AKSES / NAVIGASI EKSTERNAL TERDETEKSI (EXTERNAL_NAVIGATION)',
   SPLIT_SCREEN: 'INDIKASI SPLIT SCREEN / MULTI WINDOW (SPLIT_SCREEN)',
   FULLSCREEN_EXIT: 'KELUAR LAYAR PENUH (FULLSCREEN_EXIT)',
   COPY: 'COPY',
@@ -185,6 +189,7 @@ export function getViolationMetadata(type: ViolationType): {
 } {
   switch (type) {
     case 'EXTERNAL_OVERLAY':
+    case 'EXTERNAL_NAVIGATION':
     case 'SPLIT_SCREEN':
     case 'APP_SWITCH':
     case 'TAB_SWITCH':
@@ -274,6 +279,12 @@ export function isViolationTypeEnabled(
     case 'EXTERNAL_OVERLAY':
       return Boolean(
         security.detectExternalOverlay || security.ultraSensitiveMode
+      );
+    case 'EXTERNAL_NAVIGATION':
+      return Boolean(
+        security.detectTabSwitch ||
+          security.detectExternalOverlay ||
+          security.ultraSensitiveMode
       );
     case 'SPLIT_SCREEN':
       return Boolean(security.ultraSensitiveMode);
@@ -1040,6 +1051,20 @@ export function getEscalatingWarningContent(options: {
     };
   }
 
+  if (violationType === 'EXTERNAL_NAVIGATION') {
+    const isPenultimate = violationCount === maxViolations - 1;
+    return {
+      title: 'PERINGATAN KEAMANAN',
+      primaryMessage: 'AKSES EKSTERNAL TERDETEKSI',
+      secondaryMessage:
+        'Membuka akun, tautan, aplikasi, atau halaman eksternal tidak diperbolehkan selama ujian. Silakan tetap berada di STANSA-BRO SYSTEM.',
+      warningFooter: isPenultimate
+        ? 'Peringatan terakhir akan menyebabkan ujian dikunci.'
+        : undefined,
+      isFullscreenExit: false,
+    };
+  }
+
   if (
     violationType === 'EXTERNAL_OVERLAY' ||
     violationType === 'SPLIT_SCREEN'
@@ -1267,6 +1292,62 @@ export function loadViolationHistory(examId: string): ViolationHistory {
   } catch {
     return createEmptyViolationHistory(examId);
   }
+}
+
+export interface NavigationTargetDecision {
+  allowed: boolean;
+  reason: string;
+}
+
+/**
+ * Evaluates a navigation target URL (e.g. parent <a> link, window.open, or Android WebView
+ * navigation interception) without making fake app-name guesses or touching cross-origin DOM.
+ * Allows strictly the current STANSA origin and embedded Google Form paths.
+ */
+export function evaluateNavigationTarget(
+  rawUrl: string | URL | null | undefined,
+  currentOrigin: string
+): NavigationTargetDecision {
+  if (!rawUrl) {
+    return { allowed: true, reason: 'Empty navigation target' };
+  }
+
+  const trimmed = String(rawUrl).trim();
+  if (!trimmed || trimmed.startsWith('#')) {
+    return { allowed: true, reason: 'In-page anchor' };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed, currentOrigin || 'https://stansa.local');
+  } catch {
+    return { allowed: false, reason: 'Malformed external navigation target' };
+  }
+
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol !== 'http:' && protocol !== 'https:') {
+    return {
+      allowed: false,
+      reason: `External scheme navigation blocked (${protocol})`,
+    };
+  }
+
+  if (currentOrigin && parsed.origin === currentOrigin) {
+    return { allowed: true, reason: 'Same STANSA exam origin' };
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (
+    (host === 'docs.google.com' && /^\/forms\/.+/.test(parsed.pathname)) ||
+    (host === 'forms.gle' && parsed.pathname.length > 1)
+  ) {
+    return { allowed: true, reason: 'Embedded Google Form exam URL' };
+  }
+
+  return {
+    allowed: false,
+    reason: `External navigation blocked (${host})`,
+  };
 }
 
 export function saveViolationHistory(
