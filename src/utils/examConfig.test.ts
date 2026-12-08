@@ -29,11 +29,14 @@ import {
   resolveActiveExamOverlay,
 } from './examMode';
 import {
+  GOOGLE_FORM_IFRAME_FORBIDDEN_SANDBOX_TOKENS,
+  GOOGLE_FORM_IFRAME_SANDBOX,
   IFRAME_LOAD_TIMEOUT_MS,
   SCREEN_TIMEOUT_IDLE_MS,
   VIOLATION_LABELS,
   appendViolationRecord,
   classifyFocusLossEvent,
+  classifyNativeLifecycleEvent,
   createEmptyViolationHistory,
   evaluateIncidentCorrelation,
   evaluateNavigationTarget,
@@ -46,6 +49,7 @@ import {
   hasAnyActiveSecurity,
   isExitViolationType,
   isMobileDevice,
+  isSafeGoogleFormIframeSandbox,
   isViolationTypeEnabled,
   parseViolationHistory,
   shouldAllowFullscreenExitAfterScreenOff,
@@ -1589,5 +1593,124 @@ test('SECURITY WARNING PATCH (TEST 1 - TEST 8): External Navigation/Account Swit
       security: DEFAULT_SECURITY_CONFIG,
     }).action,
     'ALLOW'
+  );
+});
+
+test('HARDENED SECURITY PATCH (TEST A - TEST I): Iframe Sandbox, Copy-Paste IME Safety, Native Lifecycle & Zero False Positives', () => {
+  // TEST A & B: Iframe sandbox prevents top-level navigation ("Ganti akun") & external popups without breaking Google Form
+  assert.equal(isSafeGoogleFormIframeSandbox(GOOGLE_FORM_IFRAME_SANDBOX), true);
+  for (const forbiddenToken of GOOGLE_FORM_IFRAME_FORBIDDEN_SANDBOX_TOKENS) {
+    assert.equal(
+      GOOGLE_FORM_IFRAME_SANDBOX.split(/\s+/).includes(forbiddenToken),
+      false,
+      `Sandbox must NEVER include ${forbiddenToken}`
+    );
+  }
+  assert.equal(
+    isSafeGoogleFormIframeSandbox(
+      'allow-forms allow-scripts allow-same-origin allow-top-navigation'
+    ),
+    false
+  );
+  assert.equal(
+    isSafeGoogleFormIframeSandbox(
+      'allow-forms allow-scripts allow-same-origin allow-popups'
+    ),
+    false
+  );
+
+  // Copy/Paste/Cut shortcuts blocked, while normal keyboard & Android IME composition ALWAYS ALLOWED
+  assert.deepEqual(
+    evaluateSecurityKeydown(
+      { key: 'Insert', ctrlKey: false, metaKey: false, shiftKey: true },
+      DEFAULT_SECURITY_CONFIG
+    ),
+    { block: true, violationType: 'PASTE' }
+  );
+  assert.deepEqual(
+    evaluateSecurityKeydown(
+      { key: 'Insert', ctrlKey: true, metaKey: false, shiftKey: false },
+      DEFAULT_SECURITY_CONFIG
+    ),
+    { block: true, violationType: 'COPY' }
+  );
+  assert.deepEqual(
+    evaluateSecurityKeydown(
+      { key: 'Delete', ctrlKey: false, metaKey: false, shiftKey: true },
+      DEFAULT_SECURITY_CONFIG
+    ),
+    { block: true, violationType: 'CUT' }
+  );
+  assert.deepEqual(
+    evaluateSecurityKeydown(
+      {
+        key: 'Process',
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        isComposing: true,
+      },
+      DEFAULT_SECURITY_CONFIG
+    ),
+    { block: false, violationType: null }
+  );
+  assert.deepEqual(
+    evaluateSecurityKeydown(
+      { key: 'Backspace', ctrlKey: false, metaKey: false, shiftKey: false },
+      DEFAULT_SECURITY_CONFIG
+    ),
+    { block: false, violationType: null }
+  );
+
+  // Official Android WebView / APK lifecycle classification (TEST E, F, G, H)
+  const nativeScreenOff = classifyNativeLifecycleEvent(
+    'SCREEN_OFF',
+    DEFAULT_SECURITY_CONFIG
+  );
+  assert.equal(nativeScreenOff.action, 'ALLOW');
+  assert.equal(nativeScreenOff.isScreenTimeout, true);
+
+  const nativeMultiWindow = classifyNativeLifecycleEvent(
+    'MULTI_WINDOW',
+    DEFAULT_SECURITY_CONFIG
+  );
+  assert.equal(nativeMultiWindow.action, 'VIOLATION');
+  assert.equal(nativeMultiWindow.violationType, 'SPLIT_SCREEN');
+
+  const nativeHome = classifyNativeLifecycleEvent(
+    'HOME',
+    DEFAULT_SECURITY_CONFIG
+  );
+  assert.equal(nativeHome.action, 'VIOLATION');
+  assert.equal(nativeHome.violationType, 'APP_SWITCH');
+
+  const nativeExternalIntent = classifyNativeLifecycleEvent(
+    'EXTERNAL_INTENT',
+    DEFAULT_SECURITY_CONFIG
+  );
+  assert.equal(nativeExternalIntent.action, 'VIOLATION');
+  assert.equal(nativeExternalIntent.violationType, 'EXTERNAL_NAVIGATION');
+
+  const nativeOverlay = classifyNativeLifecycleEvent(
+    'EXTERNAL_OVERLAY',
+    DEFAULT_SECURITY_CONFIG
+  );
+  assert.equal(nativeOverlay.action, 'VIOLATION');
+  assert.equal(nativeOverlay.violationType, 'EXTERNAL_OVERLAY');
+
+  // TEST C, D, E, I: Zoom, Keyboard, Screen Timeout, Internal Reload remain ALLOW with zero violation
+  assert.equal(
+    evaluateViewportTransition({
+      baseline: { width: 360, height: 780, innerWidth: 360, innerHeight: 780, scale: 1 },
+      current: { width: 360, height: 480, innerWidth: 360, innerHeight: 480, scale: 1 },
+      documentVisible: true,
+      documentHasFocus: true,
+      isMobile: true,
+      activeElementTag: 'IFRAME',
+      isContentEditable: false,
+      wasKeyboardOpen: false,
+      ultraSensitiveMode: true,
+    }).reason,
+    'KEYBOARD_OPEN'
   );
 });

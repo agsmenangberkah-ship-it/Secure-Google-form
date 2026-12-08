@@ -8,8 +8,11 @@ import { isDocumentFullscreen, saveTabSwitchEvent } from '../utils/examMode';
 import {
   EXIT_EVENT_COOLDOWN_MS,
   FOCUS_POLL_INTERVAL_MS,
+  IDLE_BLUR_SETTLE_DELAY_MS,
+  SCREEN_TIMEOUT_IDLE_MS,
   VIOLATION_DEBOUNCE_MS,
   classifyFocusLossEvent,
+  classifyNativeLifecycleEvent,
   evaluateIncidentCorrelation,
   evaluateNavigationTarget,
   evaluateSecurityKeydown,
@@ -304,6 +307,18 @@ export function useExamSecurity({
       registerViolation({ type: 'CUT', reason: 'Cut action blocked' });
     };
 
+    const handleBeforeInput = (event: InputEvent) => {
+      if (!isExamStarted || !activeSecurityConfig.blockPaste) return;
+      if (
+        event.inputType === 'insertFromPaste' ||
+        event.inputType === 'insertFromPasteAsQuotation'
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        registerViolation({ type: 'PASTE', reason: 'Paste input blocked' });
+      }
+    };
+
     const handleContextMenu = (event: MouseEvent) => {
       if (!isExamStarted || !activeSecurityConfig.blockContextMenu) return;
       event.preventDefault();
@@ -530,6 +545,10 @@ export function useExamSecurity({
       logSecurityDebug('Event: WINDOW_BLUR');
 
       clearPendingBlur();
+      const settleDelayMs =
+        Date.now() - lastUserInteractionAtRef.current >= SCREEN_TIMEOUT_IDLE_MS
+          ? IDLE_BLUR_SETTLE_DELAY_MS
+          : BLUR_SETTLE_DELAY_MS;
       pendingBlurTimer = window.setTimeout(() => {
         pendingBlurTimer = null;
         if (document.visibilityState === 'hidden') return;
@@ -566,7 +585,7 @@ export function useExamSecurity({
             reason: decision.reason,
           });
         }
-      }, BLUR_SETTLE_DELAY_MS);
+      }, settleDelayMs);
     };
 
     const handleWindowFocus = () => {
@@ -700,6 +719,35 @@ export function useExamSecurity({
       }
     };
 
+    const handleNativeSecurityEvent = (event: Event) => {
+      if (!isExamStarted || isLocked) return;
+      const detail = (
+        event as CustomEvent<{ type?: string; reason?: string }>
+      ).detail;
+      const decision = classifyNativeLifecycleEvent(
+        detail?.type,
+        activeSecurityConfig
+      );
+      if (decision.isScreenTimeout) {
+        nativeScreenOffRef.current = true;
+        lastAllowedScreenOffAtRef.current = Date.now();
+        logSecurityDebug('Native lifecycle SCREEN_OFF: ALLOWED');
+        return;
+      }
+      if (String(detail?.type ?? '').trim().toUpperCase() === 'SCREEN_ON') {
+        nativeScreenOffRef.current = false;
+        lastUserInteractionAtRef.current = Date.now();
+        return;
+      }
+      if (decision.action === 'VIOLATION' && decision.violationType) {
+        logSecurityDebug('Event: NATIVE_ANDROID_LIFECYCLE', detail);
+        registerViolation({
+          type: decision.violationType,
+          reason: detail?.reason ?? decision.reason,
+        });
+      }
+    };
+
     const originalWindowOpen = window.open;
     let windowOpenGuarded = false;
     if (focusMonitorEnabled && typeof originalWindowOpen === 'function') {
@@ -741,6 +789,10 @@ export function useExamSecurity({
       'stansa:external-navigation',
       handleNativeExternalNavigation
     );
+    window.addEventListener(
+      'stansa:native-security-event',
+      handleNativeSecurityEvent
+    );
     if (focusMonitorEnabled) {
       document.addEventListener('click', handleExternalLinkClick, true);
     }
@@ -751,6 +803,7 @@ export function useExamSecurity({
     }
     if (activeSecurityConfig.blockPaste) {
       document.addEventListener('paste', handlePaste, true);
+      document.addEventListener('beforeinput', handleBeforeInput, true);
     }
     if (activeSecurityConfig.blockCut) {
       document.addEventListener('cut', handleCut, true);
@@ -862,6 +915,10 @@ export function useExamSecurity({
         'stansa:external-navigation',
         handleNativeExternalNavigation
       );
+      window.removeEventListener(
+        'stansa:native-security-event',
+        handleNativeSecurityEvent
+      );
       if (focusMonitorEnabled) {
         document.removeEventListener('click', handleExternalLinkClick, true);
       }
@@ -870,6 +927,7 @@ export function useExamSecurity({
       }
       if (activeSecurityConfig.blockPaste) {
         document.removeEventListener('paste', handlePaste, true);
+        document.removeEventListener('beforeinput', handleBeforeInput, true);
       }
       if (activeSecurityConfig.blockCut) {
         document.removeEventListener('cut', handleCut, true);

@@ -27,6 +27,7 @@ import {
   requestAppFullscreen,
 } from '../utils/examMode';
 import {
+  GOOGLE_FORM_IFRAME_SANDBOX,
   IFRAME_LOAD_TIMEOUT_MS,
   INTERNAL_IFRAME_RELOAD_GRACE_MS,
   VIOLATION_LABELS,
@@ -188,7 +189,10 @@ export function StudentExamStartedView({
   const [iframeReloadKey, setIframeReloadKey] = useState<number>(0);
   const [iframeReloadCount, setIframeReloadCount] = useState<number>(0);
   const [alertCount, setAlertCount] = useState<number>(0);
-  const internalReloadGuardUntilRef = useRef<number>(0);
+  // Protect initial Google Form iframe load and manual MUAT ULANG FORM reloads from false positives
+  const internalReloadGuardUntilRef = useRef<number>(
+    Date.now() + INTERNAL_IFRAME_RELOAD_GRACE_MS
+  );
   const securityAlertStateRef = useRef<SecurityAlertState>({
     lastAlertAtMs: 0,
     alertCount: 0,
@@ -895,13 +899,14 @@ export function StudentExamStartedView({
               FORM BELUM TAMPIL
             </h2>
             <p className="mt-2.5 max-w-md text-sm leading-relaxed text-slate-600">
-              Google Form gagal dimuat atau membutuhkan akses login akun Google.
-              Jangan keluar dari halaman STANSA.
+              Google Form belum dapat dimuat atau memerlukan pengaturan akses
+              login Google. Jangan keluar dari halaman STANSA.
             </p>
             <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-600 sm:text-sm">
-              Silakan tekan tombol <strong>MUAT ULANG FORM</strong> di bawah.
-              Jika formulir meminta login/email sekolah, masuk langsung pada
-              tampilan formulir atau hubungi pengawas.
+              Tekan tombol <strong>MUAT ULANG FORM</strong> di bawah. Jika
+              formulir meminta login akun Google, batas 1 respons, atau upload
+              file, segera hubungi pengawas/admin untuk menyesuaikan pengaturan
+              Google Form.
             </p>
             <button
               type="button"
@@ -936,8 +941,8 @@ export function StudentExamStartedView({
                   Google Form sedang dimuat...
                 </p>
                 <p className="max-w-sm text-xs leading-relaxed text-slate-500">
-                  Jika Google Form meminta login akun Google atau email, silakan
-                  login langsung di dalam formulir tanpa keluar dari STANSA.
+                  Tetap berada di halaman STANSA. Jika formulir meminta login
+                  akun Google atau tidak tampil, hubungi pengawas.
                 </p>
               </div>
             )}
@@ -961,8 +966,10 @@ export function StudentExamStartedView({
                   Silakan tekan MUAT ULANG FORM.
                 </p>
                 <p className="mt-2 max-w-md text-xs leading-relaxed text-slate-500">
-                  Catatan: Jika formulir meminta login akun Google atau email,
-                  masuk langsung di dalam formulir tanpa keluar dari STANSA.
+                  Info Pengawas/Admin: STANSA tidak membypass autentikasi
+                  Google. Pastikan pengaturan Google Form tidak mewajibkan
+                  login akun, batas 1 respons, email terverifikasi, atau upload
+                  file.
                 </p>
                 <button
                   type="button"
@@ -988,7 +995,7 @@ export function StudentExamStartedView({
               data-reload-key={String(iframeReloadKey)}
               src={embedUrl}
               title="Form Ujian"
-              allow="fullscreen"
+              sandbox={GOOGLE_FORM_IFRAME_SANDBOX}
               className="exam-frame"
               referrerPolicy="no-referrer-when-downgrade"
               onLoad={() => setIframeState('loaded')}

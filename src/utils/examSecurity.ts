@@ -77,6 +77,7 @@ export interface KeydownEventLike {
   metaKey: boolean;
   shiftKey: boolean;
   altKey?: boolean;
+  isComposing?: boolean;
 }
 
 export interface KeydownSecurityDecision {
@@ -99,11 +100,46 @@ export const KEYBOARD_WIDTH_TOLERANCE_PX = 24;
 export const KEYBOARD_TRANSITION_GRACE_MS = 900;
 export const FOCUS_POLL_INTERVAL_MS = 400;
 export const SCREEN_TIMEOUT_IDLE_MS = 15_000;
+export const IDLE_BLUR_SETTLE_DELAY_MS = 260;
 export const SCREEN_OFF_FULLSCREEN_GRACE_MS = 4_000;
 export const INTERNAL_IFRAME_RELOAD_GRACE_MS = 2_500;
 export const IFRAME_LOAD_TIMEOUT_MS = 15_000;
 export const ZOOM_SCALE_EPSILON = 0.02;
 export const ZOOM_DPR_EPSILON = 0.05;
+
+/**
+ * Restrictive HTML5 iframe sandbox for embedded Google Forms:
+ * - ALLOWS: form input, multi-section scripts, same-origin CSRF/session handling, and submit.
+ * - BLOCKS: top-level navigation (no allow-top-navigation*), popups/new tabs (no allow-popups*),
+ *   and external account switch windows ("Ganti akun" / external links inside Google Form)
+ *   without touching cross-origin DOM or overlaying the iframe.
+ */
+export const GOOGLE_FORM_IFRAME_SANDBOX =
+  'allow-forms allow-scripts allow-same-origin';
+
+export const GOOGLE_FORM_IFRAME_FORBIDDEN_SANDBOX_TOKENS: readonly string[] = [
+  'allow-top-navigation',
+  'allow-top-navigation-by-user-activation',
+  'allow-top-navigation-to-custom-protocols',
+  'allow-popups',
+  'allow-popups-to-escape-sandbox',
+];
+
+export function isSafeGoogleFormIframeSandbox(sandboxAttr: string): boolean {
+  const tokens = sandboxAttr
+    .trim()
+    .split(/\s+/)
+    .map((token) => token.toLowerCase())
+    .filter(Boolean);
+  const hasRequired =
+    tokens.includes('allow-forms') &&
+    tokens.includes('allow-scripts') &&
+    tokens.includes('allow-same-origin');
+  const hasForbidden = GOOGLE_FORM_IFRAME_FORBIDDEN_SANDBOX_TOKENS.some((bad) =>
+    tokens.includes(bad)
+  );
+  return hasRequired && !hasForbidden;
+}
 
 export const EXIT_VIOLATION_TYPES: readonly ViolationType[] = [
   'APP_SWITCH',
@@ -307,6 +343,15 @@ export function evaluateSecurityKeydown(
   }
 
   const rawKey = typeof event.key === 'string' ? event.key : '';
+  // Always allow Android/IME composition keys so virtual keyboards never trigger false positives
+  if (
+    event.isComposing ||
+    rawKey === 'Process' ||
+    rawKey === 'Unidentified'
+  ) {
+    return { block: false, violationType: null };
+  }
+
   const key = rawKey.toLowerCase();
   const ctrlOrMeta = Boolean(event.ctrlKey || event.metaKey);
   const shift = Boolean(event.shiftKey);
@@ -336,15 +381,31 @@ export function evaluateSecurityKeydown(
   }
 
   // Clipboard & selection shortcuts (strictly controlled by per-feature admin config)
-  if (security.blockCopy && ctrlOrMeta && !shift && !alt && key === 'c') {
+  if (
+    security.blockCopy &&
+    ctrlOrMeta &&
+    !shift &&
+    !alt &&
+    (key === 'c' || key === 'insert')
+  ) {
     return { block: true, violationType: 'COPY' };
   }
 
-  if (security.blockPaste && ctrlOrMeta && !shift && !alt && key === 'v') {
+  if (
+    security.blockPaste &&
+    !alt &&
+    ((ctrlOrMeta && !shift && key === 'v') ||
+      (!ctrlOrMeta && shift && key === 'insert'))
+  ) {
     return { block: true, violationType: 'PASTE' };
   }
 
-  if (security.blockCut && ctrlOrMeta && !shift && !alt && key === 'x') {
+  if (
+    security.blockCut &&
+    !alt &&
+    ((ctrlOrMeta && !shift && key === 'x') ||
+      (!ctrlOrMeta && shift && key === 'delete'))
+  ) {
     return { block: true, violationType: 'CUT' };
   }
 
@@ -1347,6 +1408,116 @@ export function evaluateNavigationTarget(
   return {
     allowed: false,
     reason: `External navigation blocked (${host})`,
+  };
+}
+
+export type NativeAndroidLifecycleEventType =
+  | 'APP_SWITCH'
+  | 'HOME'
+  | 'RECENT_APPS'
+  | 'MULTI_WINDOW'
+  | 'SPLIT_SCREEN'
+  | 'EXTERNAL_BROWSER'
+  | 'EXTERNAL_INTENT'
+  | 'EXTERNAL_OVERLAY'
+  | 'SCREEN_OFF'
+  | 'SCREEN_ON';
+
+/**
+ * Maps official Android Activity / WebView lifecycle events (when running inside
+ * an Android APK / WebView wrapper) into STANSA's unified security decisions.
+ * Never fabricates app/package detection on standard web browsers.
+ */
+export function classifyNativeLifecycleEvent(
+  eventType: string | null | undefined,
+  security: SecurityConfig
+): FocusLossDecision {
+  const normalized = String(eventType ?? '').trim().toUpperCase();
+
+  if (normalized === 'SCREEN_OFF' || normalized === 'SCREEN_ON') {
+    return {
+      action: 'ALLOW',
+      violationType: null,
+      reason:
+        normalized === 'SCREEN_OFF'
+          ? 'Automatic screen off reported by Android lifecycle'
+          : 'Screen turned back on',
+      isScreenTimeout: normalized === 'SCREEN_OFF',
+    };
+  }
+
+  if (
+    normalized === 'HOME' ||
+    normalized === 'RECENT_APPS' ||
+    normalized === 'APP_SWITCH'
+  ) {
+    if (security.detectTabSwitch || security.ultraSensitiveMode) {
+      return {
+        action: 'VIOLATION',
+        violationType: 'APP_SWITCH',
+        reason: `Android lifecycle event detected (${normalized})`,
+      };
+    }
+    return {
+      action: 'ALLOW',
+      violationType: null,
+      reason: 'App switch detection disabled',
+    };
+  }
+
+  if (normalized === 'MULTI_WINDOW' || normalized === 'SPLIT_SCREEN') {
+    if (security.ultraSensitiveMode) {
+      return {
+        action: 'VIOLATION',
+        violationType: 'SPLIT_SCREEN',
+        reason: `Android multi-window lifecycle event detected (${normalized})`,
+      };
+    }
+    return {
+      action: 'ALLOW',
+      violationType: null,
+      reason: 'Split-screen detection disabled',
+    };
+  }
+
+  if (normalized === 'EXTERNAL_BROWSER' || normalized === 'EXTERNAL_INTENT') {
+    if (
+      security.detectTabSwitch ||
+      security.detectExternalOverlay ||
+      security.ultraSensitiveMode
+    ) {
+      return {
+        action: 'VIOLATION',
+        violationType: 'EXTERNAL_NAVIGATION',
+        reason: `External browser or intent intercepted (${normalized})`,
+      };
+    }
+    return {
+      action: 'ALLOW',
+      violationType: null,
+      reason: 'External navigation monitoring disabled',
+    };
+  }
+
+  if (normalized === 'EXTERNAL_OVERLAY') {
+    if (security.detectExternalOverlay || security.ultraSensitiveMode) {
+      return {
+        action: 'VIOLATION',
+        violationType: 'EXTERNAL_OVERLAY',
+        reason: 'Window focus lost to external overlay (Android lifecycle)',
+      };
+    }
+    return {
+      action: 'ALLOW',
+      violationType: null,
+      reason: 'External overlay detection disabled',
+    };
+  }
+
+  return {
+    action: 'ALLOW',
+    violationType: null,
+    reason: 'Unknown native lifecycle event ignored',
   };
 }
 

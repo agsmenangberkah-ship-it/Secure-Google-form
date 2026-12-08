@@ -487,6 +487,24 @@ export function AdminPage({ onNavigate }: AdminPageProps) {
                       </span>
                     </p>
                   )}
+
+                  <div
+                    data-testid="admin-google-form-config-notice"
+                    className="mt-3 rounded-lg border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-xs leading-relaxed text-amber-950"
+                  >
+                    <p className="font-bold text-amber-900">
+                      Catatan Pengaturan Google Form (Pengawas / Admin)
+                    </p>
+                    <p className="mt-1 text-amber-900/90">
+                      STANSA tidak membypass autentikasi Google. Agar siswa
+                      tidak terdorong keluar ke halaman login/ganti akun Google,
+                      pastikan pada pengaturan Google Form opsi{' '}
+                      <strong>Wajib login (Require sign-in)</strong>,{' '}
+                      <strong>Batasi ke 1 jawaban (Limit to 1 response)</strong>,{' '}
+                      <strong>Kumpulkan email terverifikasi</strong>, dan{' '}
+                      <strong>Upload file</strong> dinonaktifkan.
+                    </p>
+                  </div>
                 </div>
               </div>
             </section>
